@@ -56,7 +56,6 @@
 namespace cuttlefish {
 namespace {
 
-#ifndef __APPLE__
 
 struct AggregatingErrorCollector : public google::protobuf::io::ErrorCollector {
   void RecordError(int /* line */, int /* column */,
@@ -808,7 +807,6 @@ Result<std::string> GetGfxstreamFeatures(
   return GetGfxstreamRendererFeaturesString(features);
 }
 
-#endif
 
 }  // namespace
 
@@ -879,9 +877,13 @@ Result<GpuMode> SelectGpuMode(
   (void)gpu_context_types;
   (void)graphics_availability;
 
+  // gfxstream runs on macOS through QEMU's virtio-gpu-rutabaga with a Metal
+  // backed Vulkan driver. Auto stays on the software renderer: nothing here
+  // probes the host, so hardware rendering must be asked for explicitly.
   CF_EXPECT(requested_gpu_mode == GpuMode::Auto ||
             requested_gpu_mode == GpuMode::GuestSwiftshader ||
-            requested_gpu_mode == GpuMode::None);
+            requested_gpu_mode == GpuMode::None ||
+            IsGfxstreamMode(requested_gpu_mode));
   if (requested_gpu_mode == GpuMode::Auto) {
     return GpuMode::GuestSwiftshader;
   }
@@ -947,7 +949,6 @@ Result<GpuMode> SelectGpuMode(
 #endif
 }
 
-#ifndef __APPLE__
 
 Result<GraphicsSettings> GetGraphicsSettings(
     const GpuMode gpu_mode, const std::string& gpu_vhost_user_mode,
@@ -993,6 +994,5 @@ Result<GraphicsSettings> GetGraphicsSettings(
   return graphics_settings;
 }
 
-#endif
 
 }  // namespace cuttlefish

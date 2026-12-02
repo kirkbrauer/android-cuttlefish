@@ -2,6 +2,13 @@ llvm = use_extension("@toolchains_llvm//toolchain/extensions:llvm.bzl", "llvm")
 llvm.toolchain(
     llvm_version = "19.1.7",
 )
+# macOS: pin an SDK whose .tbd files the pinned LLVM 19 ld64.lld can parse
+# (the 27.x SDKs list arm64e.x1-macos, which it rejects).
+llvm.sysroot(
+    name = "llvm_toolchain",
+    targets = ["darwin-aarch64"],
+    path = "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk",
+)
 use_repo(llvm, "llvm_toolchain")
 
 register_toolchains(

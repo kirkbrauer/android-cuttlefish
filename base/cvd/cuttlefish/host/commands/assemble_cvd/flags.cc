@@ -1266,9 +1266,6 @@ Result<CuttlefishConfig> InitializeCuttlefishConfiguration(
                       graphics_availability));
     instance.set_gpu_mode(gpu_mode);
 
-#ifdef __APPLE__
-    instance.set_enable_gpu_vhost_user(false);
-#else
     const GraphicsSettings graphics_settings = CF_EXPECT(GetGraphicsSettings(
         gpu_mode, gpu_vhost_user_mode_vec[instance_index],
         vm_manager_flag.Mode(), graphics_availability,
@@ -1292,7 +1289,6 @@ Result<CuttlefishConfig> InitializeCuttlefishConfiguration(
       instance.set_gpu_renderer_features(
           graphics_settings.gfxstream_features_string);
     }
-#endif
     calculated_gpu_mode_vec[instance_index] = gpu_mode;
 
     instance.set_restart_subprocesses(

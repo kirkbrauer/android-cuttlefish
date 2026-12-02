@@ -47,6 +47,8 @@
 #include "cuttlefish/host/libs/config/cuttlefish_config.h"
 #include "cuttlefish/host/libs/config/external_network_mode.h"
 #include "cuttlefish/host/libs/config/gpu_mode.h"
+#include "cuttlefish/host/libs/config/guest_hwui_renderer.h"
+#include "cuttlefish/host/libs/config/guest_renderer_preload.h"
 #include "cuttlefish/host/libs/config/mte.h"
 #include "cuttlefish/host/libs/feature/command_source.h"
 #include "cuttlefish/host/libs/vm_manager/configure_multiple_boot_devices.h"
@@ -195,6 +197,23 @@ QemuManager::ConfigureGraphics(
     return CF_ERR("Unhandled GPU mode: " << GpuModeString(gpu_mode));
   }
 
+  // Same as crosvm_manager.cpp. Without these the guest's init_graphics.rc
+  // fails to set debug.hwui.renderer and HWUI picks its own default; skiavk
+  // puts SystemUI in a crash loop on this stack.
+  if (auto r = instance.guest_hwui_renderer();
+      r != GuestHwuiRenderer::kUnknown) {
+    bootconfig_args["androidboot.hardware.guest_hwui_renderer"] = ToString(r);
+  }
+
+  const auto guest_renderer_preload = instance.guest_renderer_preload();
+  if (guest_renderer_preload == GuestRendererPreload::kEnabled) {
+    bootconfig_args["androidboot.hardware.guest_disable_renderer_preload"] =
+        "false";
+  } else if (guest_renderer_preload == GuestRendererPreload::kDisabled) {
+    bootconfig_args["androidboot.hardware.guest_disable_renderer_preload"] =
+        "true";
+  }
+
   if (!instance.gpu_angle_feature_overrides_enabled().empty()) {
     bootconfig_args["androidboot.hardware.angle_feature_overrides_enabled"] =
         instance.gpu_angle_feature_overrides_enabled();
@@ -216,11 +235,9 @@ QemuManager::ConfigureBootDevices(
     case Arch::Arm:
       return {{{"androidboot.boot_devices", "3f000000.pcie"}}};
     case Arch::Arm64:
-#ifdef __APPLE__
-      return {{{"androidboot.boot_devices", "3f000000.pcie"}}};
-#else
+      // QEMU virt places the PCIe host bridge at the high ECAM (4010000000)
+      // under HVF on Apple Silicon, same as under KVM.
       return {{{"androidboot.boot_devices", "4010000000.pcie"}}};
-#endif
     case Arch::RiscV64:
       return {{{"androidboot.boot_devices", "soc/30000000.pci"}}};
     case Arch::X86:
@@ -415,11 +432,20 @@ Result<std::vector<MonitorCommand>> QemuManager::StartCommands(
   qemu_cmd.AddParameter("-object");
 #ifdef __APPLE__
   /*
-   * No vhost-user devices there, and a guest on a shared file mapping
-   * is several times slower under HVF.
+   * A guest on a shared file mapping is several times slower under HVF, so use
+   * anonymous memory -- unless a vhost-user device is in play, which needs the
+   * guest RAM as a shareable fd to map it ("Failed initializing vhost-user
+   * memory map, consider using -object memory-backend-file share=on").
    */
-  qemu_cmd.AddParameter("memory-backend-ram,size=", instance.memory_mb(), "M",
-                        ",id=vm_ram");
+  if (!instance.vhost_user_vsock() && !instance.vhost_user_block()) {
+    qemu_cmd.AddParameter("memory-backend-ram,size=", instance.memory_mb(),
+                          "M", ",id=vm_ram");
+  } else {
+    qemu_cmd.AddParameter("memory-backend-file,size=", instance.memory_mb(),
+                          "M", ",prealloc=on,share=on,mem-path=",
+                          instance.PerInstanceInternalPath("qemu.mem"),
+                          ",id=vm_ram");
+  }
 #else
   qemu_cmd.AddParameter("memory-backend-file,size=", instance.memory_mb(), "M",
                         ",prealloc=on,share=on,mem-path=",
@@ -480,8 +506,21 @@ Result<std::vector<MonitorCommand>> QemuManager::StartCommands(
   const GpuMode gpu_mode = instance.gpu_mode();
   if ((IsGuestRenderingMode(gpu_mode) && !instance.enable_webrtc()) ||
       IsGfxstreamMode(gpu_mode)) {
+#ifdef __APPLE__
+    // Only one display backend can own the guest scanout. A native window is
+    // the default (lowest latency); CVD_QEMU_VNC=1 selects VNC instead.
+    const char* use_vnc = std::getenv("CVD_QEMU_VNC");
+    if (use_vnc != nullptr && std::string(use_vnc) == "1") {
+      qemu_cmd.AddParameter("-vnc");
+      qemu_cmd.AddParameter("127.0.0.1:", instance.qemu_vnc_server_port());
+    } else {
+      qemu_cmd.AddParameter("-display");
+      qemu_cmd.AddParameter("cocoa,show-cursor=on");
+    }
+#else
     qemu_cmd.AddParameter("-vnc");
     qemu_cmd.AddParameter("127.0.0.1:", instance.qemu_vnc_server_port());
+#endif
   } else {
     qemu_cmd.AddParameter("-display");
     qemu_cmd.AddParameter("none");
@@ -523,10 +562,50 @@ Result<std::vector<MonitorCommand>> QemuManager::StartCommands(
       }
     }
 
+#ifdef __APPLE__
+    if (IsGfxstreamMode(gpu_mode)) {
+      // Host Vulkan driver: Mesa's kosmickrisp (Vulkan -> Metal). MoltenVK
+      // cannot compile gfxstream's compositor shaders ("SPIR-V to MSL
+      // conversion error") so every host composite failed and the scanout
+      // stayed black. Override with CVD_VK_ICD_FILENAMES.
+      const char* env_icd = std::getenv("CVD_VK_ICD_FILENAMES");
+      const std::string icd =
+          env_icd != nullptr
+              ? std::string(env_icd)
+              : HostUsrSharePath("vulkan/icd.d/libkosmickrisp_icd.json");
+      qemu_cmd.AddEnvironmentVariable("VK_DRIVER_FILES", icd);
+      qemu_cmd.AddEnvironmentVariable("VK_ICD_FILENAMES", icd);
+
+      // gfxstream's host composer dlopen()s libEGL.dylib / libGLESv2.dylib
+      // (ANGLE) by bare name, which only finds them through the dyld fallback
+      // path. run_cvd does not forward DYLD_* from its own environment (SIP),
+      // so set it on this command. Default: <qemu prefix>/gfxlib.
+      const char* env_gfx = std::getenv("CVD_GFXSTREAM_LIB_DIR");
+      const std::string gfxlib =
+          env_gfx != nullptr ? std::string(env_gfx)
+                             : instance.qemu_binary_dir() + "/../../gfxlib";
+      qemu_cmd.AddEnvironmentVariable("DYLD_FALLBACK_LIBRARY_PATH", gfxlib);
+    }
+#endif
+
+    // Present crosvm's display identity. The guest image's input configuration
+    // is built against it: the IDC files in com.google.cf.input.config hardcode
+    // touch.displayId = local:4619827353912518656, i.e. EDID PNP "GGL" and the
+    // hash of "CrosvmDisplay". QEMU's default ("RHT"/"QEMU Monitor") matches no
+    // display, so Android drops every touch event. These must be part of the
+    // single -device argument. max_outputs must cover every configured display.
     qemu_cmd.AddParameter(
         gpu_device, ",id=gpu0",
         fmt::format(",addr={:0>2x}.0", VmManager::kGpuPciSlotNum),
-        ",xres=", display_config.width, ",yres=", display_config.height);
+#ifdef __APPLE__
+        ",max_outputs=", display_configs.size(),
+#endif
+        ",xres=", display_config.width, ",yres=", display_config.height
+#ifdef __APPLE__
+        ,
+        ",edid-vendor=GGL,edid-name=CrosvmDisplay"
+#endif
+    );
   }
 
   if (!instance.console()) {
@@ -909,7 +988,6 @@ Result<std::vector<MonitorCommand>> QemuManager::StartCommands(
   qemu_cmd.AddParameter("-msg");
   qemu_cmd.AddParameter("timestamp=on");
 
-#ifdef __linux__
   if (instance.vhost_user_vsock()) {
     const std::string vhost_socket =
         fmt::format("{}/vsock_{}_{}/vhost.socket", TempDir(),
@@ -919,7 +997,9 @@ Result<std::vector<MonitorCommand>> QemuManager::StartCommands(
     qemu_cmd.AddParameter("-device");
     qemu_cmd.AddParameter(
         "vhost-user-vsock-pci-non-transitional,chardev=char_vsock");
-  } else {
+  }
+#ifdef __linux__
+  else {
     qemu_cmd.AddParameter("-device");
     qemu_cmd.AddParameter("vhost-vsock-pci-non-transitional,guest-cid=",
                           instance.vsock_guest_cid());

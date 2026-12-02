@@ -20,10 +20,8 @@
 #include "cuttlefish/host/commands/assemble_cvd/guest_config.h"
 #include "cuttlefish/host/graphics_detector/graphics_detector.pb.h"
 #include "cuttlefish/host/libs/config/gpu_mode.h"
-#ifndef __APPLE__
 #include "cuttlefish/host/libs/config/guest_hwui_renderer.h"
 #include "cuttlefish/host/libs/config/guest_renderer_preload.h"
-#endif
 #include "cuttlefish/host/libs/config/vmm_mode.h"
 #include "cuttlefish/result/result.h"
 
@@ -36,8 +34,6 @@ Result<GpuMode> SelectGpuMode(
     GpuMode requested_gpu_mode, VmmMode vmm, const GuestConfig& guest_config,
     const std::string& gpu_context_types,
     const gfxstream::proto::GraphicsAvailability& graphics_availability);
-
-#ifndef __APPLE__
 
 struct GraphicsSettings {
   bool enable_gpu_vhost_user = false;
@@ -57,7 +53,5 @@ Result<GraphicsSettings> GetGraphicsSettings(
     const GuestConfig& guest_config, const std::string& guest_hwui_renderer,
     const std::string& guest_renderer_preload,
     const std::string& gpu_renderer_features);
-
-#endif
 
 }  // namespace cuttlefish

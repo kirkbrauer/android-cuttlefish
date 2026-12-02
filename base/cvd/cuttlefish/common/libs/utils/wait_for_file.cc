@@ -26,6 +26,7 @@
 
 #include <chrono>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "android-base/file.h"
@@ -130,6 +131,22 @@ Result<void> WaitForFile(const std::string& path, int timeoutSec) {
 
   CF_EXPECT(WaitForFileInternal(path, timeoutSec, inotify.get()));
 
+  return {};
+}
+
+#else
+
+// No inotify off Linux: poll. The callers wait on a handful of sockets created
+// by a daemon that is already starting, so 20ms granularity is plenty.
+Result<void> WaitForFile(const std::string& path, int timeoutSec) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(timeoutSec);
+  while (!FileExists(path)) {
+    if (std::chrono::steady_clock::now() >= deadline) {
+      return CF_ERR("Timed out waiting for " << path);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
   return {};
 }
 

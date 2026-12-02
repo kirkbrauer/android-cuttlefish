@@ -46,8 +46,6 @@
 #include "cuttlefish/files/file_is_socket.h"
 #include "cuttlefish/result/result.h"
 
-#ifdef __linux__
-
 namespace cuttlefish {
 namespace {
 
@@ -77,20 +75,18 @@ Result<bool> IsUnixSocketListeningViaProc(const std::string& path) {
 }
 #else
 Result<bool> IsUnixSocketListeningViaLsof(const std::string& path) {
-  static const std::regex socket_state_regex("TST=(.*)");
-
-  Command lsof("/usr/bin/lsof");
-  lsof.AddParameter(/*"format"*/ "-F", /*"connection state"*/ "TST");
+  // lsof lives in /usr/sbin on macOS, and exits non-zero when no process has
+  // the file open. It reports no TCP state (TST) for unix sockets, so a
+  // process holding the socket is the signal: the daemon binds and listens
+  // back to back, and a bare client could not have connected to it yet.
+  Command lsof("/usr/sbin/lsof");
+  lsof.AddParameter(/*"format"*/ "-F", /*"file name"*/ "n");
   lsof.AddParameter(path);
-  const std::string lsof_out = CF_EXPECT(RunAndCaptureStdout(std::move(lsof)));
-
-  VLOG(0) << "lsof stdout:|" << lsof_out << "|";
-
-  std::smatch socket_state_match;
-  if (!std::regex_search(lsof_out, socket_state_match, socket_state_regex)) {
+  Result<std::string> lsof_out = RunAndCaptureStdout(std::move(lsof));
+  if (!lsof_out.has_value()) {
     return false;
   }
-  return socket_state_match.size() == 2 && socket_state_match[1] == "LISTEN";
+  return lsof_out->find("n" + path) != std::string::npos;
 }
 #endif
 
@@ -164,5 +160,3 @@ Result<void> WaitForUnixSocketListeningWithoutConnect(const std::string& path,
 }
 
 }  // namespace cuttlefish
-
-#endif
