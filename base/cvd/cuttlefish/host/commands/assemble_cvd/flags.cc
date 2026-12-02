@@ -1175,8 +1175,17 @@ Result<CuttlefishConfig> InitializeCuttlefishConfiguration(
     // or is_bt_netsim is here for backwards compatibility only
     instance.set_has_bluetooth(enable_host_bluetooth || is_bt_netsim);
     // rootcanal and bt_connector should handle Bluetooth (instead of netsim)
+#ifdef __APPLE__
+    // The netsimd that exists on macOS (the Android Emulator's) serves HCI on a
+    // TCP port but does not implement the --fd_startup_str transport that
+    // attaches a guest through the hvc5 fifos. So the bluetooth connector,
+    // which bridges those fifos to rootcanal_hci_port, stays on even though
+    // netsim is the controller.
+    instance.set_enable_host_bluetooth_connector(enable_host_bluetooth);
+#else
     instance.set_enable_host_bluetooth_connector(enable_host_bluetooth &&
                                                  !is_bt_netsim);
+#endif
 
     bool is_uwb_netsim = is_netsim_all || netsim_uwb_vec[instance_index];
     // netsim has its own connector for uwb

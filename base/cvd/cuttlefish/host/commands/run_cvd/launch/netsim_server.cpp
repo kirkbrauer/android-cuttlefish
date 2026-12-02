@@ -227,6 +227,14 @@ class NetsimServer : public CommandSource {
         device.chips.emplace_back(chip);
         has_bluetooth_chip_ = true;
       }
+#ifdef __APPLE__
+      // The bluetooth connector bridges the guest's hvc5 fifos to netsim's HCI
+      // TCP port (see assemble_cvd/flags.cc), so netsim is the controller but
+      // gets no chip; it still has to listen on the HCI port.
+      if (instance.has_bluetooth() && instance.enable_host_bluetooth_connector()) {
+        has_bluetooth_chip_ = true;
+      }
+#endif
       // Add uwb chip if enabled
       if (config_.enable_host_uwb() && !instance.enable_host_uwb_connector()) {
         Chip chip("UWB");
