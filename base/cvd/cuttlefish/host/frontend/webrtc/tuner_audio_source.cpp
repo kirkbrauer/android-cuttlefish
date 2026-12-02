@@ -16,6 +16,7 @@
 
 #include "cuttlefish/host/frontend/webrtc/tuner_audio_source.h"
 
+#include <fcntl.h>
 #include <sys/socket.h>  // IWYU pragma: keep
 #include <sys/types.h>
 
@@ -57,8 +58,16 @@ TunerAudioSource::TunerAudioSource(const std::string& pcm_socket_path,
       frame_bytes_(channels_ * kBytesPerSample),
       prime_bytes_(kPrimePeriods * kFramesPer10Ms * frame_bytes_),
       max_fifo_bytes_(kMaxFifoPeriods * kFramesPer10Ms * frame_bytes_),
+#ifdef SOCK_NONBLOCK
       fd_(SharedFD::SocketLocalClient(pcm_socket_path, false,
                                       SOCK_STREAM | SOCK_NONBLOCK)) {
+#else
+      // No SOCK_NONBLOCK on macOS: connect blocking, then switch modes below.
+      fd_(SharedFD::SocketLocalClient(pcm_socket_path, false, SOCK_STREAM)) {
+  if (fd_->IsOpen()) {
+    fd_->Fcntl(F_SETFL, fd_->Fcntl(F_GETFL, 0) | O_NONBLOCK);
+  }
+#endif
   if (fd_->IsOpen()) {
     LOG(INFO) << "Tuner audio source connected to " << pcm_socket_path;
   } else {

@@ -26,7 +26,12 @@
 #define HAVE_ARPA_INET_H 1
 
 /* Define to 1 if you have the <byteswap.h> header file. */
+/* byteswap.h is a glibc header; macOS has no equivalent. datatypes.h falls back
+ * to ntohl()/ntohll() from <netinet/in.h> when this is unset, and
+ * HAVE_NETINET_IN_H is defined below, so the fallback is available. */
+#ifndef __APPLE__
 #define HAVE_BYTESWAP_H 1
+#endif
 
 /* Define to 1 if you have the `inet_aton' function. */
 #define HAVE_INET_ATON 1

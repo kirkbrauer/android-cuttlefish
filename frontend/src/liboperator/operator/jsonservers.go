@@ -51,25 +51,15 @@ func (c *JSONUnix) Send(val interface{}) error {
 	}
 	c.writeMtx.Lock()
 	defer c.writeMtx.Unlock()
-	_, err = c.conn.Write(s)
-	return err
+	return c.writeMsg(s)
 }
 
 func (c *JSONUnix) Recv(val interface{}) error {
-	l, err := c.getNextMsgLen()
+	msg, err := c.readMsg()
 	if err != nil {
 		return err
 	}
-	if l > len(c.buff) {
-		// The smallest multiple of 4096 that'll fit the message
-		l = (l + 4095) & ^4095
-		c.buff = make([]byte, l)
-	}
-	n, err := c.conn.Read(c.buff)
-	if err != nil {
-		return err
-	}
-	return json.Unmarshal(c.buff[:n], val)
+	return json.Unmarshal(msg, val)
 }
 
 func (c *JSONUnix) Close() {
@@ -78,16 +68,3 @@ func (c *JSONUnix) Close() {
 	c.conn.Close()
 }
 
-func (c *JSONUnix) getNextMsgLen() (int, error) {
-	var n int
-	var errInner error
-	err := c.raw.Read(func(fd uintptr) bool {
-		buff := make([]byte, 0)
-		n, _, errInner = syscall.Recvfrom(int(fd), buff, syscall.MSG_TRUNC|syscall.MSG_PEEK)
-		return errInner != syscall.EAGAIN
-	})
-	if err != nil {
-		return -1, err
-	}
-	return n, errInner
-}

@@ -52,11 +52,16 @@
 #include "cuttlefish/host/libs/config/cuttlefish_config.h"
 #include "cuttlefish/host/libs/config/logging.h"
 #include "cuttlefish/host/libs/config/openwrt_args.h"
+#ifndef __APPLE__
 #include "cuttlefish/host/libs/display_server/display_server_frame_source.h"
+#endif
 #include "cuttlefish/host/libs/input_connector/input_connector.h"
 #include "cuttlefish/host/libs/screen_connector/composition_manager.h"
 #include "cuttlefish/host/libs/screen_connector/frame_source.h"
+#include "cuttlefish/host/libs/screen_connector/rawfb_frame_source.h"
+#ifndef __APPLE__
 #include "cuttlefish/host/libs/screen_connector/wayland_frame_source.h"
+#endif
 #include "cuttlefish/result/result.h"
 
 DEFINE_bool(multitouch, true,
@@ -501,6 +506,17 @@ int CuttlefishMain() {
   }
 
   std::unique_ptr<FrameSource> frame_source;
+#ifdef __APPLE__
+  // qemu cannot hand the guest a wayland socket, so frames arrive from the
+  // VMM's display backend instead (-display rawfb,path=...).
+  {
+    Result<std::unique_ptr<RawFbFrameSource>> result =
+        RawFbFrameSource::Create(frames_fd);
+    CHECK(result.has_value())
+        << "Failed to create rawfb frame source: " << result.error();
+    frame_source = std::move(*result);
+  }
+#else
   if (instance.enable_display_server()) {
     // cvd_display_server terminates crosvm's wayland display socket and
     // forwards the frames over its own socket.
@@ -517,6 +533,7 @@ int CuttlefishMain() {
         << "Failed to create wayland frame source: " << result.error();
     frame_source = std::move(*result);
   }
+#endif
 
   auto display_handler = std::make_shared<DisplayHandler>(
       *streamer, screenshot_handler, std::move(frame_source),

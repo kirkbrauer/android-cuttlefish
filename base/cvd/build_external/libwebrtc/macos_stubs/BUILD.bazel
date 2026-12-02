@@ -1,0 +1,9 @@
+package(default_visibility = ["//visibility:public"])
+
+# See cocoa_threading_stub.cc for why this is a stub rather than the real
+# Objective-C++ implementation.
+cc_library(
+    name = "cocoa_threading_stub",
+    srcs = ["cocoa_threading_stub.cc"],
+    target_compatible_with = ["@platforms//os:macos"],
+)

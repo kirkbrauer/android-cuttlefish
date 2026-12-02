@@ -165,11 +165,11 @@ fruit::Component<> runCvdComponent(
       .install(VhostInputDevicesComponent)
       .install(AutoCmd<CarAudioControlProxy>::Component)
       .install(AutoCmd<VirtualTunerServer>::Component)
+      .install(launchStreamerComponent)
 #ifdef __linux__
       .install(AutoCmd<ModemSimulator>::Component)
       .install(McuComponent)
       .install(WmediumdServerComponent)
-      .install(launchStreamerComponent)
       .install(Ti50EmulatorComponent, instance)
       .install(VhostUserMediaDevicesComponent)
 #endif

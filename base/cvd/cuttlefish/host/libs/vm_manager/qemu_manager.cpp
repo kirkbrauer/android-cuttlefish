@@ -507,15 +507,32 @@ Result<std::vector<MonitorCommand>> QemuManager::StartCommands(
   if ((IsGuestRenderingMode(gpu_mode) && !instance.enable_webrtc()) ||
       IsGfxstreamMode(gpu_mode)) {
 #ifdef __APPLE__
-    // Only one display backend can own the guest scanout. A native window is
-    // the default (lowest latency); CVD_QEMU_VNC=1 selects VNC instead.
-    const char* use_vnc = std::getenv("CVD_QEMU_VNC");
-    if (use_vnc != nullptr && std::string(use_vnc) == "1") {
+    // Only one display backend can own the guest scanout; with more than one
+    // attached QEMU gives it to the first and the others only ever show
+    // "Display output is not active".
+    //
+    // With WebRTC the default is rawfb: the streamer's usual frame source is a
+    // Wayland compositor that the *guest* connects to, which needs the VMM to
+    // hand the guest a Wayland socket (crosvm's --wayland-sock) and qemu has no
+    // equivalent. So qemu pushes raw framebuffers to the socket the streamer is
+    // already listening on (ui/rawfb.c in the qemu tree, and
+    // host/libs/screen_connector/rawfb_frame_source.cpp here).
+    //
+    // CVD_QEMU_COCOA=1 opens a native window instead (lowest latency, no
+    // streamer needed); CVD_QEMU_VNC=1 selects VNC.
+    const auto env_is_set = [](const char* name) {
+      const char* v = std::getenv(name);
+      return v != nullptr && std::string(v) == "1";
+    };
+    if (env_is_set("CVD_QEMU_VNC")) {
       qemu_cmd.AddParameter("-vnc");
       qemu_cmd.AddParameter("127.0.0.1:", instance.qemu_vnc_server_port());
-    } else {
+    } else if (env_is_set("CVD_QEMU_COCOA") || !instance.enable_webrtc()) {
       qemu_cmd.AddParameter("-display");
       qemu_cmd.AddParameter("cocoa,show-cursor=on");
+    } else {
+      qemu_cmd.AddParameter("-display");
+      qemu_cmd.AddParameter("rawfb,path=", instance.frames_socket_path());
     }
 #else
     qemu_cmd.AddParameter("-vnc");

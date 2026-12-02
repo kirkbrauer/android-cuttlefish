@@ -73,3 +73,7 @@ include("//cuttlefish/host/commands/vhost_user_media:vhost_user_media.MODULE.baz
 include("//cuttlefish/host/commands/vhost_user_sound:vhost_user_sound.MODULE.bazel")
 include("//host_tests:host_tests.MODULE.bazel")
 include("//toolchain:toolchain.MODULE.bazel")
+
+# The system's opus, used only on macOS (Homebrew's): see build_external/system_opus.
+system_opus = use_extension("//build_external/system_opus:system_opus.bzl", "system_opus")
+use_repo(system_opus, "system_opus")

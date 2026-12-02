@@ -20,6 +20,7 @@
 #include <api/audio_codecs/builtin_audio_encoder_factory.h>
 #include <api/create_peerconnection_factory.h>
 #include <api/peer_connection_interface.h>
+#include <rtc_base/network_constants.h>
 
 #include "absl/log/log.h"
 
@@ -97,6 +98,18 @@ CreatePeerConnectionFactory(
   // By default the loopback network is ignored, but generating candidates for
   // it is useful when using TCP port forwarding.
   options.network_ignore_mask = 0;
+#ifdef __APPLE__
+  // Also ignore VPN interfaces. Both peers are on this machine, so loopback is
+  // the only route that can win on merit -- but a corporate VPN presents a
+  // reachable /32 that ICE happily pairs over, and every frame and input event
+  // then takes a round trip through the tunnel. Observed as candidates split 40
+  // to utun4 against 24 to lo0, with STUN going to a public address, which read
+  // as input lag and drift rather than as a routing problem.
+  //
+  // Gated to Apple because the Linux deployments this code was written for run
+  // the client on another host, where a VPN may be the only path that works.
+  options.network_ignore_mask |= webrtc::ADAPTER_TYPE_VPN;
+#endif
   peer_connection_factory->SetOptions(options);
 
   return peer_connection_factory;

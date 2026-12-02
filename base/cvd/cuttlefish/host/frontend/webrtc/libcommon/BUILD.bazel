@@ -230,7 +230,6 @@ cf_cc_library(
     include_cleaner_enabled = False,
     deps = [
         ":audio_device",
-        ":av1_nvenc_encoder_provider",
         ":builtin_decoder_provider",
         ":builtin_encoder_provider",
         ":composite_decoder_factory",
@@ -241,7 +240,14 @@ cf_cc_library(
         "//cuttlefish/result",
         "@abseil-cpp//absl/log",
         "@libwebrtc",
-    ],
+    ] + select({
+        # NVENC is NVIDIA hardware encoding via CUDA; there is no CUDA toolchain
+        # on macOS, and no NVIDIA GPU to use it with. The provider registry is
+        # populated at link time (alwayslink), so dropping it just means the
+        # built-in software encoders are the only ones registered.
+        "@platforms//os:linux": [":av1_nvenc_encoder_provider"],
+        "//conditions:default": [],
+    }),
 )
 
 cf_cc_library(

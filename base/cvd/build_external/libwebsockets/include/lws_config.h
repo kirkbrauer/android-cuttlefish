@@ -63,7 +63,9 @@
 #define LWS_HAVE_HMAC_CTX_new
 #define LWS_HAVE_MALLOC_H
 #define LWS_HAVE_MALLOC_TRIM
+#ifdef __linux__
 #define LWS_HAVE_MALLOC_USABLE_SIZE
+#endif
 /* #undef LWS_HAVE_mbedtls_md_setup */
 /* #undef LWS_HAVE_mbedtls_net_init */
 /* #undef LWS_HAVE_mbedtls_rsa_complete */
@@ -81,8 +83,12 @@
 /* #undef LWS_HAVE_NEW_UV_VERSION_H */
 #define LWS_HAVE_OPENSSL_ECDH_H
 /* #undef LWS_HAVE_OPENSSL_STACK */
+#ifdef __linux__
 #define LWS_HAVE_PIPE2
+#endif
+#ifdef __linux__
 #define LWS_HAVE_EVENTFD
+#endif
 #define LWS_HAVE_PTHREAD_H
 #define LWS_HAVE_RSA_SET0_KEY
 #define LWS_HAVE_RSA_verify_pss_mgf1

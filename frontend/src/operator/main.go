@@ -23,6 +23,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,6 +38,7 @@ const (
 	DefaultTLSCertDir         = "/etc/cuttlefish-common/operator/cert"
 	DefaultStaticFilesDir     = "static"    // relative path
 	DefaultInterceptDir       = "intercept" // relative path
+	DefaultStunServers        = "stun:stun.l.google.com:19302"
 	DefaultWebUIUrl           = ""
 	DefaultListenAddress      = "127.0.0.1"
 	DefaultInfraConfigTTL     = 6 * time.Hour
@@ -97,6 +99,15 @@ func main() {
 	infraConfigDelegate := flag.String("infra_config_delegate", "", "Path to delegate binary returning infrastructure config JSON.")
 	infraConfigTTL := flag.Duration("infra_config_ttl", DefaultInfraConfigTTL, "Default TTL for cached infrastructure config.")
 	infraConfigTimeout := flag.Duration("infra_config_timeout", DefaultInfraConfigTimeout, "Timeout for executing infrastructure config delegate.")
+	// Both peers are on this machine, so ICE only needs host candidates and a
+	// STUN server is pure overhead. It is actively harmful on a network that
+	// blocks it: the WebRTC connection stalls in ICE gathering while
+	// stun.l.google.com times out, and the client shows a UI that never receives
+	// video and never delivers input -- indistinguishable from a frozen stream.
+	// Comma-separated, empty to disable.
+	stunServers := flag.String("stun_servers", DefaultStunServers,
+		"Comma-separated STUN server URLs offered to peers; empty for none "+
+			"(correct for a local device, and required on networks that block STUN).")
 
 	flag.Parse()
 
@@ -115,11 +126,19 @@ func main() {
 
 	pool := operator.NewDevicePool()
 	polledSet := operator.NewPolledSet()
+	// Must serialise as [] and not null: the client passes this straight to the
+	// RTCPeerConnection constructor, and a null iceServers member fails with
+	// "can't be converted to a sequence". A nil Go slice marshals to null, so
+	// start from an empty one.
+	iceServers := []apiv1.IceServer{}
+	for _, u := range strings.Split(*stunServers, ",") {
+		if u = strings.TrimSpace(u); u != "" {
+			iceServers = append(iceServers, apiv1.IceServer{URLs: []string{u}})
+		}
+	}
 	config := apiv1.InfraConfig{
-		Type: "config",
-		IceServers: []apiv1.IceServer{
-			{URLs: []string{"stun:stun.l.google.com:19302"}},
-		},
+		Type:       "config",
+		IceServers: iceServers,
 	}
 
 	var infraConfigProvider operator.InfraConfigProvider = operator.NewStaticInfraConfigProvider(config)

@@ -20,6 +20,21 @@ cf_cc_library(
 )
 
 cf_cc_library(
+    name = "rawfb_frame_source",
+    srcs = ["rawfb_frame_source.cpp"],
+    hdrs = ["rawfb_frame_source.h"],
+    deps = [
+        ":frame_source",
+        "//cuttlefish/host/libs/config:cuttlefish_config",
+        "//cuttlefish/host/libs/wayland:wayland_server_callbacks",
+        "//cuttlefish/result:expect",
+        "//cuttlefish/result:result_type",
+        "@abseil-cpp//absl/log",
+        "@abseil-cpp//absl/log:check",
+    ],
+)
+
+cf_cc_library(
     name = "wayland_frame_source",
     srcs = ["wayland_frame_source.cpp"],
     hdrs = ["wayland_frame_source.h"],

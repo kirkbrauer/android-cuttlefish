@@ -124,8 +124,11 @@ cf_cc_library(
     hdrs = ["gamepad.h"],
     depend_on_what_you_use_enabled = False,
     include_cleaner_enabled = False,
-    deps = [
-    ],
+    deps = select({
+        # <linux/input.h> event codes: the virtio-input ABI shared with the guest.
+        "@platforms//os:macos": ["//build_external/linux_input_headers"],
+        "//conditions:default": [],
+    }),
 )
 
 cf_cc_library(
@@ -134,8 +137,11 @@ cf_cc_library(
     hdrs = ["keyboard.h"],
     depend_on_what_you_use_enabled = False,
     include_cleaner_enabled = False,
-    deps = [
-    ],
+    deps = select({
+        # <linux/input.h> event codes: the virtio-input ABI shared with the guest.
+        "@platforms//os:macos": ["//build_external/linux_input_headers"],
+        "//conditions:default": [],
+    }),
 )
 
 cf_cc_library(
@@ -157,10 +163,16 @@ cf_cc_library(
     hdrs = ["local_recorder.h"],
     depend_on_what_you_use_enabled = False,
     include_cleaner_enabled = False,
-    linkopts = [
-        "-lopus",
-    ],
-    deps = [
+    linkopts = select({
+        # opus comes from @system_opus on macOS; Homebrew's prefix is not on the
+        # default library path.
+        "@platforms//os:macos": [],
+        "//conditions:default": ["-lopus"],
+    }),
+    deps = select({
+        "@platforms//os:macos": ["@system_opus//:opus"],
+        "//conditions:default": [],
+    }) + [
         "//cuttlefish/common/libs/fs",
         "//cuttlefish/host/libs/screen_connector:video_frame_buffer",
         "@abseil-cpp//absl/log",

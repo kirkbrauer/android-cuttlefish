@@ -1,0 +1,13 @@
+# Linux input event codes, for macOS builds only.
+#
+# These constants are the virtio-input wire ABI shared with the Android guest,
+# so they are vendored verbatim from the UAPI header rather than redefined.
+cc_library(
+    name = "linux_input_headers",
+    hdrs = [
+        "linux/input.h",
+        "linux/input-event-codes.h",
+    ],
+    includes = ["."],
+    visibility = ["//visibility:public"],
+)

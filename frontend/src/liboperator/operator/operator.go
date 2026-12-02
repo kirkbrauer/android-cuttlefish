@@ -44,12 +44,12 @@ func createUnixSocketEndpoint(path string) (*net.UnixListener, error) {
 	if err := os.RemoveAll(path); err != nil {
 		return nil, fmt.Errorf("failed to clean previous socket: %w", err)
 	}
-	addr, err := net.ResolveUnixAddr("unixpacket", path)
+	addr, err := net.ResolveUnixAddr(unixSocketNetwork, path)
 	if err != nil {
 		// Returns a loop function that will immediately return an error when invoked
 		return nil, fmt.Errorf("failed to create unix address from path: %w", err)
 	}
-	sock, err := net.ListenUnix("unixpacket", addr)
+	sock, err := net.ListenUnix(unixSocketNetwork, addr)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create unix socket: %w", err)
 	}

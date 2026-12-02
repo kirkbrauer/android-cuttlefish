@@ -191,6 +191,11 @@ cf_cc_library(
     depend_on_what_you_use_enabled = False,
     include_cleaner_enabled = False,
     deps = [
+    ] + select({
+        # <linux/input.h> event codes: the virtio-input ABI shared with the guest.
+        "@platforms//os:macos": ["//build_external/linux_input_headers"],
+        "//conditions:default": [],
+    }) + [
         ":libcuttlefish_webrtc_adb_handler",
         ":libcuttlefish_webrtc_bluetooth_handler",
         ":libcuttlefish_webrtc_display_handler",
@@ -404,9 +409,6 @@ cf_cc_binary(
     ],
     depend_on_what_you_use_enabled = False,
     include_cleaner_enabled = False,
-    target_compatible_with = [
-        "@platforms//os:linux",
-    ],
     deps = [
         ":libcuttlefish_webrtc_adb_handler",
         ":libcuttlefish_webrtc_audio_handler",
@@ -449,13 +451,12 @@ cf_cc_binary(
         "//cuttlefish/host/libs/config:gpu_mode",
         "//cuttlefish/host/libs/config:logging",
         "//cuttlefish/host/libs/config:openwrt_args",
-        "//cuttlefish/host/libs/display_server:display_server_frame_source",
         "//cuttlefish/host/libs/input_connector",
         "//cuttlefish/host/libs/location",
         "//cuttlefish/host/libs/screen_connector",
         "//cuttlefish/host/libs/screen_connector:frame_source",
         "//cuttlefish/host/libs/screen_connector:video_frame_buffer",
-        "//cuttlefish/host/libs/screen_connector:wayland_frame_source",
+        "//cuttlefish/host/libs/screen_connector:rawfb_frame_source",
         "//cuttlefish/posix:strerror",
         "//cuttlefish/result",
         "@abseil-cpp//absl/cleanup",
@@ -477,5 +478,11 @@ cf_cc_binary(
         "@libwebsockets",
         "@libyuv",
         "@protobuf",
-    ],
+    ] + select({
+        "@platforms//os:macos": [],
+        "//conditions:default": [
+            "//cuttlefish/host/libs/display_server:display_server_frame_source",
+            "//cuttlefish/host/libs/screen_connector:wayland_frame_source",
+        ],
+    }),
 )

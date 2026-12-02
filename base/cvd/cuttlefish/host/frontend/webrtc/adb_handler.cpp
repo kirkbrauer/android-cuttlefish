@@ -76,10 +76,18 @@ AdbHandler::AdbHandler(
 
 
 AdbHandler::~AdbHandler() {
-    // Send a message to the looper to shut down.
-    uint64_t v = 1;
-    // TODO(schuffelen): Handle unused result
-    (void)shutdown_->Write(&v, sizeof(v));
+    // Send a message to the looper to shut down. This must go through
+    // EventfdWrite rather than a plain Write: SharedFD::Event is an eventfd on
+    // Linux, where write(2) is the way to signal it, but on macOS it is a
+    // kqueue fd, and write(2) on a kqueue fails with ENXIO. The failure was
+    // silently discarded, so ReadLoop's Select() never woke, join() below
+    // blocked forever, and because ~AdbHandler runs on the streamer's
+    // signal-thread (via ClientHandler teardown) that thread was wedged --
+    // every later request-offer went unanswered and the web UI just spun.
+    if (shutdown_->EventfdWrite(1) != 0) {
+      LOG(ERROR) << "Failed to signal AdbHandler shutdown: "
+                 << shutdown_->StrError();
+    }
     // Shut down the socket as well.  Not srictly necessary.
     adb_socket_->Shutdown(SHUT_RDWR);
     read_thread_.join();

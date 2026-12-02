@@ -31,6 +31,28 @@ namespace cuttlefish {
 namespace webrtc_streaming {
 
 // ServerConnection over Unix socket
+// macOS does not implement SOCK_SEQPACKET for AF_UNIX; see Connect().
+#ifdef __APPLE__
+constexpr int kUnixSocketType = SOCK_STREAM;
+
+// Read exactly len bytes, since a stream socket may return them in pieces.
+// Returns false on EOF or error.
+bool RecvExactly(SharedFD& conn, void* buf, size_t len) {
+  uint8_t* p = static_cast<uint8_t*>(buf);
+  while (len > 0) {
+    auto n = conn->Recv(p, len, 0);
+    if (n <= 0) {
+      return false;
+    }
+    p += n;
+    len -= static_cast<size_t>(n);
+  }
+  return true;
+}
+#else
+constexpr int kUnixSocketType = SOCK_SEQPACKET;
+#endif
+
 class UnixServerConnection : public ServerConnection {
  public:
   UnixServerConnection(const std::string& addr,
@@ -78,6 +100,26 @@ bool UnixServerConnection::Send(const Json::Value& msg) {
   Json::StreamWriterBuilder factory;
   auto str = Json::writeString(factory, msg);
   std::lock_guard<std::mutex> lock(write_mtx_);
+#ifdef __APPLE__
+  // SOCK_STREAM: prefix the length so the peer can find the boundary. Written in
+  // one call together with the payload so a message is never split by a partial
+  // write at the front.
+  std::vector<uint8_t> framed(sizeof(uint32_t) + str.size());
+  const uint32_t len = static_cast<uint32_t>(str.size());
+  memcpy(framed.data(), &len, sizeof(len));
+  memcpy(framed.data() + sizeof(len), str.data(), str.size());
+  size_t sent = 0;
+  while (sent < framed.size()) {
+    auto n = conn_->Send(framed.data() + sent, framed.size() - sent, 0);
+    if (n <= 0) {
+      LOG(ERROR) << "Failed to send data to signaling server: "
+                 << conn_->StrError();
+      return false;
+    }
+    sent += static_cast<size_t>(n);
+  }
+  return true;
+#else
   auto res =
       conn_->Send(reinterpret_cast<const uint8_t*>(str.c_str()), str.size(), 0);
   if (res < 0) {
@@ -89,13 +131,18 @@ bool UnixServerConnection::Send(const Json::Value& msg) {
   // A SOCK_SEQPACKET unix socket will send the entire message or fail, but it
   // won't send a partial message.
   return res == str.size();
+#endif
 }
 
 void UnixServerConnection::Connect() {
   // The thread could be running if this is a Reconnect
   StopThread();
 
-  conn_ = SharedFD::SocketLocalClient(addr_, false, SOCK_SEQPACKET);
+  // macOS has no AF_UNIX SOCK_SEQPACKET, so fall back to SOCK_STREAM and
+  // reintroduce message boundaries with a 4-byte length prefix. The operator
+  // does the same (see liboperator/operator/operator.go). Everything above this
+  // layer still sees whole messages.
+  conn_ = SharedFD::SocketLocalClient(addr_, false, kUnixSocketType);
   if (!conn_->IsOpen()) {
     LOG(ERROR) << "Failed to connect to unix socket: " << conn_->StrError();
     if (auto o = observer_.lock(); o) {
@@ -160,6 +207,39 @@ void UnixServerConnection::ReadLoop() {
       }
     }
     if (rset.IsSet(conn_)) {
+#ifdef __APPLE__
+      // Read the 4-byte length, then exactly that many payload bytes. MSG_TRUNC
+      // and MSG_PEEK-for-size are Linux extensions and there are no datagram
+      // boundaries to discover here anyway.
+      uint32_t msg_len = 0;
+      if (!RecvExactly(conn_, &msg_len, sizeof(msg_len))) {
+        auto observer = observer_.lock();
+        if (observer) {
+          observer->OnClose();
+        }
+        break;
+      }
+      if (msg_len > (16u << 20)) {
+        LOG(ERROR) << "Signaling message length " << msg_len
+                   << " is implausible; the stream is out of sync";
+        if (auto observer = observer_.lock(); observer) {
+          observer->OnError("signaling stream out of sync");
+        }
+        return;
+      }
+      buffer.resize(msg_len);
+      if (msg_len > 0 && !RecvExactly(conn_, buffer.data(), msg_len)) {
+        auto observer = observer_.lock();
+        if (observer) {
+          observer->OnClose();
+        }
+        break;
+      }
+      if (auto observer = observer_.lock(); observer) {
+        observer->OnReceive(buffer.data(), msg_len, false);
+      }
+      continue;
+#else
       auto size = conn_->Recv(buffer.data(), 0, MSG_TRUNC | MSG_PEEK);
       if (size > buffer.size()) {
         // Enlarge enough to accommodate size bytes and be a multiple of 4096
@@ -185,6 +265,7 @@ void UnixServerConnection::ReadLoop() {
       if (observer) {
         observer->OnReceive(buffer.data(), res, false);
       }
+#endif
     }
   }
 }

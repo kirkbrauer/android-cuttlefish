@@ -46,7 +46,9 @@
 #define LWS_HAVE_STRING_H
 
 /* Define to 1 if you have the <sys/prctl.h> header file. */
+#ifdef __linux__
 #define LWS_HAVE_SYS_PRCTL_H
+#endif
 
 /* Define to 1 if you have the <sys/resource.h> header file. */
 #define LWS_HAVE_SYS_RESOURCE_H
@@ -66,7 +68,9 @@
 /* Define to 1 if you have the <unistd.h> header file. */
 #define LWS_HAVE_UNISTD_H
 
+#ifdef __linux__
 #define LWS_HAVE_TCP_USER_TIMEOUT
+#endif
 
 /* Define to 1 if you have the `vfork' function. */
 #define LWS_HAVE_VFORK
@@ -81,7 +85,9 @@
 #define LWS_HAVE_WORKING_VFORK
 
 /* Define to 1 if execvpe() exists */
+#ifdef __linux__
 #define LWS_HAVE_EXECVPE
+#endif
 
 /* Define to 1 if you have the <zlib.h> header file. */
 /* #undef LWS_HAVE_ZLIB_H */

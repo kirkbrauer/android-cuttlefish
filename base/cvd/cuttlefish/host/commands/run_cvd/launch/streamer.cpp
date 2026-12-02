@@ -157,7 +157,18 @@ class StreamerSockets : public virtual SetupFeature {
   std::string Name() const override { return "StreamerSockets"; }
   bool Enabled() const override {
     bool is_accelerated = !IsGuestRenderingMode(instance_.gpu_mode());
+#ifdef __APPLE__
+    // qemu with an accelerated GPU is excluded below because the streamer's
+    // usual frame source is a Wayland compositor that the guest connects to,
+    // and only crosvm can hand the guest that socket. On macOS qemu instead
+    // pushes frames into this same socket with -display rawfb, so the streamer
+    // does have a source and should be enabled. See
+    // host/libs/screen_connector/rawfb_frame_source.cpp.
+    (void)is_accelerated;
+    return true;
+#else
     return !(VmManagerIsQemu(config_) && is_accelerated);
+#endif
   }
 
  private:

@@ -24,5 +24,9 @@ cf_cc_library(
         "//cuttlefish/common/libs/utils:cf_endian",
         "//cuttlefish/result",
         "@abseil-cpp//absl/log:check",
-    ],
+    ] + select({
+        # <linux/input.h> event codes: the virtio-input ABI shared with the guest.
+        "@platforms//os:macos": ["//build_external/linux_input_headers"],
+        "//conditions:default": [],
+    }),
 )

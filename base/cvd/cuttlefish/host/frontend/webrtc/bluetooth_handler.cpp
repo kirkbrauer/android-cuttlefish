@@ -39,10 +39,14 @@ BluetoothHandler::BluetoothHandler(
 }
 
 BluetoothHandler::~BluetoothHandler() {
-  // Send a message to the looper to shut down.
-  uint64_t v = 1;
-  // TODO(schuffelen): Handle unused result
-  (void)shutdown_->Write(&v, sizeof(v));
+  // Send a message to the looper to shut down. See the equivalent comment in
+  // adb_handler.cpp: a plain Write() on SharedFD::Event works only on Linux,
+  // where it is an eventfd. On macOS it is a kqueue fd and write(2) returns
+  // ENXIO, so ReadLoop's Select() never wakes and join() below deadlocks.
+  if (shutdown_->EventfdWrite(1) != 0) {
+    LOG(ERROR) << "Failed to signal BluetoothHandler shutdown: "
+               << shutdown_->StrError();
+  }
   // Shut down the socket as well.  Not strictly necessary.
   rootcanal_socket_->Shutdown(SHUT_RDWR);
   read_thread_.join();

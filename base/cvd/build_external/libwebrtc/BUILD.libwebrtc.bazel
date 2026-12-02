@@ -684,10 +684,6 @@ cc_library(
         "modules/third_party/g722/g722_decode.c",
         "modules/third_party/g722/g722_encode.c",
         "modules/video_capture/device_info_impl.cc",
-        "modules/video_capture/linux/device_info_linux.cc",
-        "modules/video_capture/linux/device_info_v4l2.cc",
-        "modules/video_capture/linux/video_capture_linux.cc",
-        "modules/video_capture/linux/video_capture_v4l2.cc",
         "modules/video_capture/video_capture_factory.cc",
         "modules/video_capture/video_capture_impl.cc",
         "modules/video_capture/video_capture_options.cc",
@@ -971,6 +967,14 @@ cc_library(
         "rtc_base/file_rotating_stream.cc",
         "rtc_base/frequency_tracker.cc",
         "rtc_base/ifaddrs_converter.cc",
+    ] + select({
+        "@platforms//os:macos": [
+            # CreateIfAddrsConverter(): the Linux build gets this from
+            # ifaddrs_converter.cc, macOS from the mac_ variant.
+            "rtc_base/mac_ifaddrs_converter.cc",
+        ],
+        "//conditions:default": [],
+    }) + [
         "rtc_base/internal/default_socket_server.cc",
         "rtc_base/ip_address.cc",
         "rtc_base/log_sinks.cc",
@@ -1757,6 +1761,7 @@ cc_library(
         "modules/audio_device/linux/pulseaudiosymboltable_linux.h",
         "modules/audio_device/mac/audio_device_mac.h",
         "modules/audio_device/mac/audio_mixer_manager_mac.h",
+        "modules/audio_device/mac/audio_ring_buffer_mac.h",
         "modules/audio_device/mock_audio_device_buffer.h",
         "modules/audio_device/test_audio_device_impl.h",
         "modules/audio_mixer/audio_frame_manipulator.h",
@@ -3152,18 +3157,14 @@ cc_library(
     ],
     defines = [
         "_XOPEN_SOURCE",
-        "HAVE_STRONG_GETAUXVAL=1",
         "WEBRTC_HAVE_SCTP",
         "ABSL_ALLOCATOR_NOTHROW=1",
-        "_GNU_SOURCE",
         "USE_NSS_CERTS=1",
         "USE_GLIB=1",
         "WEBRTC_USE_BUILTIN_ILBC=1",
-        "HAVE_WEAK_GETAUXVAL=1",
         "CRC32C_TESTS_BUILT_WITH_GLOG=0",
         "HAVE_ARM64_CRC32C=0",
         "BWE_TEST_LOGGING_COMPILE_TIME_ENABLE=0",
-        "USE_AURA=1",
         "WEBRTC_CODEC_OPUS",
         "WEBRTC_USE_BUILTIN_OPUS=1",
         "HAVE_BUILTIN_PREFETCH=1",
@@ -3173,7 +3174,12 @@ cc_library(
         "WEBRTC_POSIX",
         "_LARGEFILE64_SOURCE",
         "WEBRTC_HAVE_DCSCTP",
-        "WEBRTC_LINUX",
+        "WEBRTC_MAC",
+        # pthread_spis.h hides _PTHREAD_MUTEX_POLICY_FIRSTFIT (used by
+        # rtc_base/synchronization/mutex_pthread.h under WEBRTC_MAC) when
+        # _XOPEN_SOURCE is defined -- which it is, above -- unless
+        # _DARWIN_C_SOURCE is also set.
+        "_DARWIN_C_SOURCE",
         "BYTE_ORDER_BIG_ENDIAN=0",
         "WEBRTC_STRICT_FIELD_TRIALS=0",
         "WEBRTC_INCLUDE_INTERNAL_AUDIO_DEVICE",
@@ -3182,14 +3188,11 @@ cc_library(
         "WEBRTC_CODEC_ILBC",
         "WEBRTC_LIBRARY_IMPL",
         "RTC_ENABLE_VP9",
-        "USE_UDEV",
-        "WEBRTC_ENABLE_AVX2",
         "HAVE_WEBRTC_VIDEO",
         "WEBRTC_DUMMY_FILE_DEVICES",
         "WEBRTC_NON_STATIC_TRACE_EVENT_HANDLERS=1",
         "WEBRTC_APM_DEBUG_DUMP=0",
         "WEBRTC_OPUS_VARIABLE_COMPLEXITY=0",
-        "USE_X11=1",
         "RTC_DAV1D_IN_INTERNAL_DECODER_FACTORY",
         "WEBRTC_WITHOUT_RUST",
         "WEBRTC_DEPRECATE_PLAN_B",
@@ -3220,10 +3223,21 @@ cc_library(
         "third_party/crc32c/src/include",
         "webrtc",
     ],
-    linkopts = [
-        "-lopus",
-    ],
-    deps = [
+    linkopts = select({
+        # On macOS opus comes from the @system_opus repo in deps instead, since
+        # the vendored shim header needs a real <opus/opus.h> on the path.
+        "@platforms//os:macos": [
+            "-framework Foundation",  # cocoa_threading.mm
+        ],
+        "//conditions:default": ["-lopus"],
+    }),
+    deps = select({
+        "@platforms//os:macos": [
+            "@system_opus//:opus",
+            "@//build_external/libwebrtc/macos_stubs:cocoa_threading_stub",
+        ],
+        "//conditions:default": [],
+    }) + [
         "@//build_external/libwebrtc:third_party",
         "@//build_external/libwebrtc:webrtc_config",
         "@abseil-cpp//absl/algorithm",

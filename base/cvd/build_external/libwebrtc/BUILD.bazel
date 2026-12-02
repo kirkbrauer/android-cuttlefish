@@ -67,7 +67,11 @@ cc_library(
     ],
     includes = ["."],
     linkopts = [
-        "-lopus",
+    ] + select({
+        # opus arrives via @system_opus on macOS; see BUILD.libwebrtc.bazel.
+        "@platforms//os:macos": [],
+        "//conditions:default": ["-lopus"],
+    }) + [
     ],
     deps = [
         "@crc32c",
