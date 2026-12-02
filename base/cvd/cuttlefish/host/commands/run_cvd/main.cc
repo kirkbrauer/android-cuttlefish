@@ -160,16 +160,16 @@ fruit::Component<> runCvdComponent(
       .bindInstance(*environment)
       .install(VhostDeviceVsockComponent)
       .install(AutoCmd<VhalProxyServer>::Component)
-#ifdef __linux__
       .install(AutoCmd<AutomotiveProxyService>::Component)
-      .install(AutoCmd<ModemSimulator>::Component)
       .install(AutoCmd<TombstoneReceiver>::Component)
-      .install(McuComponent)
       .install(VhostInputDevicesComponent)
-      .install(WmediumdServerComponent)
-      .install(launchStreamerComponent)
       .install(AutoCmd<CarAudioControlProxy>::Component)
       .install(AutoCmd<VirtualTunerServer>::Component)
+#ifdef __linux__
+      .install(AutoCmd<ModemSimulator>::Component)
+      .install(McuComponent)
+      .install(WmediumdServerComponent)
+      .install(launchStreamerComponent)
       .install(Ti50EmulatorComponent, instance)
       .install(VhostUserMediaDevicesComponent)
 #endif

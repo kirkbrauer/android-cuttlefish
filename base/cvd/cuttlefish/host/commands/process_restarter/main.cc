@@ -64,7 +64,12 @@ absl::string_view ExecutableShortName(absl::string_view short_name) {
 
 Result<SubprocessOptions> OptionsForExecutable(absl::string_view name) {
   const auto& config = CF_EXPECT(CuttlefishConfig::Get());
-  auto options = SubprocessOptions().ExitWithParent(true);
+  auto options = SubprocessOptions();
+#ifdef __linux__
+  // Without PR_SET_PDEATHSIG (macOS) the default is already "exit with parent",
+  // which Command applies only on Linux.
+  options = std::move(options).ExitWithParent(true);
+#endif
   std::string short_name{ExecutableShortName(name)};
   if (Contains(config->straced_host_executables(), short_name)) {
     const auto& instance = config->ForDefaultInstance();

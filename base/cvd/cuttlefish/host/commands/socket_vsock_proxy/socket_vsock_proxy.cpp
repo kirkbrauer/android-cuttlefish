@@ -15,7 +15,9 @@
  */
 
 #include <fcntl.h>
+#ifdef __linux__
 #include <linux/vm_sockets.h>
+#endif
 #include <signal.h>
 #include <unistd.h>
 

@@ -163,7 +163,6 @@ class SharedFD {
                                     int in_type, mode_t mode);
   static SharedFD SocketLocalServer(int port, int type);
 
-#ifdef __linux__
   // For binding in vsock, svm_cid from `cid` param would be either
   // VMADDR_CID_ANY, VMADDR_CID_LOCAL, VMADDR_CID_HOST or their own CID, and it
   // is used for indicating connections which it accepts from.
@@ -180,7 +179,6 @@ class SharedFD {
   // VMADDR_CID_HOST
   static SharedFD VsockClient(unsigned int cid, unsigned int port, int type,
                               bool vhost_user);
-#endif
 
   auto operator<=>(const SharedFD&) const = default;
 

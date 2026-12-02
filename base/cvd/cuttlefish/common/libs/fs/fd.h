@@ -38,6 +38,9 @@
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
+#else
+// No eventfd on macOS; Fd::Event is a kqueue and these are the values it moves.
+typedef uint64_t eventfd_t;
 #endif
 
 #include <chrono>
@@ -133,8 +136,8 @@ class Fd : public ReaderWriterSeeker {
   static Result<Fd, int> SocketLocalServer(int port, int type);
   static Result<Fd, int> ShmOpen(absl::string_view name, int oflag, int mode);
 
-#ifdef __linux__
   static Result<Fd, int> Event(int initval = 0, int flags = 0);
+#ifdef __linux__
   static Result<Fd, int> InotifyFd();
 #endif
   // Usages outside of Linux without vhost-user-vsock use AF_VSOCK and fail
@@ -215,9 +218,7 @@ class Fd : public ReaderWriterSeeker {
   Result<uint64_t, int> Read(void* buf, uint64_t count) override;
   Result<uint64_t, int> PRead(void* buf, uint64_t count,
                               uint64_t offset) const override;
-#ifdef __linux__
   int EventfdRead(eventfd_t* value);
-#endif
   ssize_t Send(const void* buf, size_t len, int flags);
   ssize_t SendMsg(const struct msghdr* msg, int flags);
 
@@ -254,9 +255,7 @@ class Fd : public ReaderWriterSeeker {
   Result<uint64_t, int> Write(const void* buf, uint64_t count) override;
   Result<uint64_t, int> PWrite(const void* buf, uint64_t count,
                                uint64_t offset) override;
-#ifdef __linux__
   int EventfdWrite(eventfd_t value);
-#endif
   bool IsATTY();
 
   int Futimens(const struct timespec times[2]);

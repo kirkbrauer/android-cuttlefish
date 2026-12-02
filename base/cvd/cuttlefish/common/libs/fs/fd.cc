@@ -27,6 +27,8 @@
 #include <sys/mman.h>
 #ifdef __linux__
 #include <sys/sendfile.h>
+#else
+#include <sys/event.h>
 #endif
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -171,6 +173,33 @@ Result<Fd, int> Fd::Event(int initval, int flags) {
   int fd = TEMP_FAILURE_RETRY(eventfd(initval, flags));
   CF_EXPECTVF(fd >= 0, errno, "eventfd({}, {}) failed: {}", initval, flags,
               ::cuttlefish::StrError());
+  return Fd(fd, 0);
+}
+#else
+// macOS has no eventfd. A kqueue with one registered EVFILT_USER event does the
+// same job for how Cuttlefish uses it (one pollable "stop" / "wake up" signal):
+// a single descriptor, poll(POLLIN) reports it readable once NOTE_TRIGGER
+// fires, and reading drains it. `initval` and `flags` are ignored; every caller
+// passes the defaults.
+namespace {
+// Any nonzero identifier works; the kqueue only ever holds this one event.
+constexpr uintptr_t kEventIdent = 1;
+}  // namespace
+
+Result<Fd, int> Fd::Event(int initval, int flags) {
+  (void)initval;
+  (void)flags;
+  const int fd = kqueue();
+  CF_EXPECTVF(fd >= 0, errno, "kqueue() failed: {}", ::cuttlefish::StrError());
+
+  struct kevent ev {};
+  EV_SET(&ev, kEventIdent, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+  if (kevent(fd, &ev, 1, nullptr, 0, nullptr) < 0) {
+    const int err = errno;
+    close(fd);
+    return CF_ERRVF(err, "registering EVFILT_USER failed: {}",
+                    ::cuttlefish::StrError());
+  }
   return Fd(fd, 0);
 }
 #endif
@@ -842,6 +871,25 @@ int Fd::EventfdRead(eventfd_t* value) {
 
   return eventfd_read(fd_, value);
 }
+#else
+int Fd::EventfdRead(eventfd_t* value) {
+  LocalErrno record_errno(errno_);
+
+  struct kevent out {};
+  const struct timespec immediately = {0, 0};
+  const int n = kevent(fd_, nullptr, 0, &out, 1, &immediately);
+  if (n < 0) {
+    return -1;
+  }
+  if (n == 0) {
+    errno = EAGAIN;
+    return -1;
+  }
+  if (value != nullptr) {
+    *value = 1;
+  }
+  return 0;
+}
 #endif
 
 ssize_t Fd::Send(const void* buf, size_t len, int flags) {
@@ -973,6 +1021,15 @@ int Fd::EventfdWrite(eventfd_t value) {
   LocalErrno record_errno(errno_);
 
   return eventfd_write(fd_, value);
+}
+#else
+int Fd::EventfdWrite(eventfd_t value) {
+  LocalErrno record_errno(errno_);
+  (void)value;
+
+  struct kevent ev {};
+  EV_SET(&ev, kEventIdent, EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+  return kevent(fd_, &ev, 1, nullptr, 0, nullptr) < 0 ? -1 : 0;
 }
 #endif
 

@@ -861,7 +861,22 @@ Result<std::vector<MonitorCommand>> QemuManager::StartCommands(
   qemu_cmd.AddParameter("-device");
   qemu_cmd.AddParameter("virtio-keyboard-pci,disable-legacy=on");
 
-#ifdef __linux__
+  // Touchscreens, one per display and touchpad, plus the switches and rotary
+  // devices. Their backends are the cf_vhost_user_input processes serving these
+  // sockets, so they are how a client's touches reach the guest; without them
+  // the guest only has the virtio-mouse and virtio-keyboard above. vhost-user is
+  // a userspace protocol over a unix socket, so it works on macOS as long as
+  // QEMU was built with --enable-vhost-user.
+  const int display_cnt = instance.display_configs().size();
+  const int touchpad_cnt = instance.touchpad_configs().size();
+  for (int i = 0; i < display_cnt + touchpad_cnt; ++i) {
+    qemu_cmd.AddParameter("-chardev");
+    qemu_cmd.AddParameter("socket,path=", instance.touch_socket_path(i),
+                          ",id=touch", i);
+    qemu_cmd.AddParameter("-device");
+    qemu_cmd.AddParameter("vhost-user-input-pci,chardev=touch", i);
+  }
+
   qemu_cmd.AddParameter("-chardev");
   qemu_cmd.AddParameter("socket,path=", SwitchesSocketPath(instance),
                         ",id=switches0");
@@ -876,7 +891,6 @@ Result<std::vector<MonitorCommand>> QemuManager::StartCommands(
   qemu_cmd.AddParameter("-device");
   qemu_cmd.AddParameter(
       "vhost-user-input-pci,chardev=rotary0,indirect_desc=off,queue_reset=off");
-#endif
 
   auto vhost_net = instance.vhost_net() ? ",vhost=on" : "";
 
