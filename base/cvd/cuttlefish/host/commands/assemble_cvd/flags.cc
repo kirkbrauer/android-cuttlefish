@@ -710,8 +710,13 @@ Result<CuttlefishConfig> InitializeCuttlefishConfiguration(
   std::string default_enable_virtiofs = "";
   std::string comma_str = "";
 
+#ifndef __APPLE__
+  // On macOS every instance gets its own full os_composite.img (qemu cannot read
+  // crosvm's composite format) and overlays are not implemented, so instances
+  // do not share a mutable disk and no overlay is needed.
   CF_EXPECT(FLAGS_use_overlay || instance_nums.size() == 1,
             "`--use_overlay=false` is incompatible with multiple instances");
+#endif
   CF_EXPECT(!instance_nums.empty(), "Requires at least one instance.");
 
   auto rootcanal_instance_num = *instance_nums.begin() - 1;
