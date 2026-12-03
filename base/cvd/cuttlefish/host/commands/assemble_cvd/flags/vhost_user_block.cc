@@ -42,7 +42,13 @@ Result<VhostUserBlockFlag> VhostUserBlockFlag::FromGlobalGflags(
   const gflags::CommandLineFlagInfo flag_info =
       gflags::GetCommandLineFlagInfoOrDie(kFlagName);
   FromGflags<bool> result = CF_EXPECT(
-      BoolFromGlobalGflags(flag_info, kFlagName, VmManagerIsQemu(vm_manager)));
+      BoolFromGlobalGflags(flag_info, kFlagName,
+#ifdef __APPLE__
+                           // crosvm's block device does not run on macOS
+                           false));
+#else
+                           VmManagerIsQemu(vm_manager)));
+#endif
   for (const bool value : result.values) {
     if (value) {
       CF_EXPECT(VmManagerIsCrosvm(vm_manager) || VmManagerIsQemu(vm_manager),

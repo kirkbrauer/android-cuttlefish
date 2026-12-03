@@ -22,6 +22,17 @@
 
 namespace cuttlefish {
 
-std::string TempDir() { return StringFromEnv("TMPDIR", "/tmp"); }
+std::string TempDir() {
+#ifdef __APPLE__
+  // macOS gives every user a TMPDIR under /var/folders/ of about 50
+  // characters. The unix sockets Cuttlefish makes under it (gRPC servers,
+  // vhost-user, the control socket) then pass the 103 characters sun_path
+  // allows. Use it only when it leaves room.
+  const std::string tmpdir = StringFromEnv("TMPDIR", "/tmp");
+  return tmpdir.size() <= 24 ? tmpdir : "/tmp";
+#else
+  return StringFromEnv("TMPDIR", "/tmp");
+#endif
+}
 
 }  // namespace cuttlefish

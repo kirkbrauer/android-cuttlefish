@@ -144,6 +144,15 @@ bool UseQemuPrebuilt() {
 }
 
 std::string DefaultQemuBinaryDir() {
+#ifdef __APPLE__
+  // The macOS host package carries its own QEMU (HVF, rutabaga/gfxstream,
+  // vhost-user) in qemu/bin. Another QEMU on PATH, such as Homebrew's, lacks
+  // rutabaga.
+  const std::string bundled = HostBinaryDir() + "/../qemu/bin";
+  if (FileExists(bundled + "/qemu-system-aarch64")) {
+    return bundled;
+  }
+#endif
   if (UseQemuPrebuilt()) {
     return HostBinaryDir() + "/" + HostArchStr() + "-linux-gnu/qemu";
   }

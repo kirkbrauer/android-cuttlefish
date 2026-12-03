@@ -44,9 +44,14 @@ Result<VmManagerFlag> VmManagerFlag::FromGlobalGflags(
   std::vector<absl::string_view> vm_manager_str_vec =
       absl::StrSplit(FLAGS_vm_manager, ',');
 
+#ifdef __APPLE__
+  // crosvm has no Hypervisor.framework backend: QEMU (HVF) is the only VMM.
+  VmmMode default_vmm = VmmMode::kQemu;
+#else
   VmmMode default_vmm = IsHostCompatible(guest_configs[0].target_arch)
                             ? VmmMode::kCrosvm
                             : VmmMode::kQemu;
+#endif
 
   std::vector<VmmMode> vmm_vec;
   for (absl::string_view vmm_str : vm_manager_str_vec) {

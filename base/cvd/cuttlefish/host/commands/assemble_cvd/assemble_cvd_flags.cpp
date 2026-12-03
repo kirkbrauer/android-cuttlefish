@@ -446,7 +446,7 @@ DEFINE_vec(
 DEFINE_string(early_tmp_dir, cuttlefish::TempDir(),
               "Parent directory to use for temporary files in early startup");
 
-DEFINE_vec(enable_tap_devices, "true",
+DEFINE_vec(enable_tap_devices, CF_DEFAULTS_ENABLE_TAP_DEVICES,
            "TAP devices are used on linux for connecting to the network "
            "outside the current machine.");
 

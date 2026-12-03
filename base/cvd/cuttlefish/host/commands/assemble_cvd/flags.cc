@@ -442,8 +442,19 @@ Result<CuttlefishConfig> InitializeCuttlefishConfiguration(
   if (guest_configs[0].ti50_emulator.empty() ||
       IsLegacyTi50Emulator(
           DefaultHostArtifactsPath(guest_configs[0].ti50_emulator), fs)) {
+#ifdef __APPLE__
+    // The secure_env that builds for macOS is the oemlock-only one
+    // (secure_env_only_oemlock.cpp): nothing on the host answers the guest's
+    // Weaver channel. A guest told to use it (com.android.hardware.weaver.cf)
+    // blocks system_server's main thread in IWeaver.getConfig() from
+    // LockSettingsService, and with it every service bind that thread delivers:
+    // the phone's Bluetooth never starts and the boot fails on it.
+    static constexpr char kDefaultSecure[] =
+        "oemlock,guest_keymint_insecure,guest_gatekeeper_insecure";
+#else
     static constexpr char kDefaultSecure[] =
         "oemlock,guest_keymint_insecure,guest_gatekeeper_insecure,weaver";
+#endif
     SetCommandLineOptionWithMode("secure_hals", kDefaultSecure,
                                  google::FlagSettingMode::SET_FLAGS_DEFAULT);
   } else {

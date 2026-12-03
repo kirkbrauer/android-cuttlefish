@@ -27,8 +27,13 @@
 
 namespace cuttlefish {
 
+#ifdef __APPLE__
+constexpr char kDefaultOPeratorControlSocketPath[] =
+    "/tmp/cuttlefish/operator_control";  // macOS has no /run
+#else
 constexpr char kDefaultOPeratorControlSocketPath[] =
     "/run/cuttlefish/operator_control";
+#endif
 
 /**
  * OperatorControlConn represents a connection to the Operator's control socket.

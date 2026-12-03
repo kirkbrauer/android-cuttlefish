@@ -258,3 +258,45 @@
 
 // Virtual Cpufreq default configuration path
 #define CF_DEFAULTS_VCPU_CONFIG_PATH ""
+
+// macOS (Apple Silicon) host: QEMU with HVF and no Linux host networking. There
+// are no tap devices, no cvdnetwork group and no /run, and several host
+// services exist only as Linux prebuilts. These defaults make a plain
+// `cvd create` / `cvd load` launch the configuration that works there, so that
+// tools that cannot pass launch flags (Host Orchestrator, for one) need none.
+#ifdef __APPLE__
+#undef CF_DEFAULTS_DEVICE_EXTERNAL_NETWORK
+#define CF_DEFAULTS_DEVICE_EXTERNAL_NETWORK "slirp"
+#define CF_DEFAULTS_ENABLE_TAP_DEVICES "false"
+#undef CF_DEFAULTS_VHOST_USER_VSOCK
+#define CF_DEFAULTS_VHOST_USER_VSOCK cuttlefish::kVhostUserVsockModeTrue
+#undef CF_DEFAULTS_GPU_MODE
+#define CF_DEFAULTS_GPU_MODE \
+  cuttlefish::GpuModeString(cuttlefish::GpuMode::GfxstreamGuestAngle)
+#undef CF_DEFAULTS_GUEST_HWUI_RENDERER
+#define CF_DEFAULTS_GUEST_HWUI_RENDERER "skiagl"
+// Wi-Fi needs wmediumd and a vhost-user mac80211_hwsim device (not yet).
+#undef CF_DEFAULTS_ENABLE_WIFI
+#define CF_DEFAULTS_ENABLE_WIFI false
+#undef CF_DEFAULTS_AP_KERNEL_IMAGE
+#define CF_DEFAULTS_AP_KERNEL_IMAGE ""
+#undef CF_DEFAULTS_AP_ROOTFS_IMAGE
+#define CF_DEFAULTS_AP_ROOTFS_IMAGE ""
+// Linux-only host services.
+#undef CF_DEFAULTS_ENABLE_HOST_UWB
+#define CF_DEFAULTS_ENABLE_HOST_UWB false
+#undef CF_DEFAULTS_NETSIM_UWB
+#define CF_DEFAULTS_NETSIM_UWB false
+#undef CF_DEFAULTS_ENABLE_HOST_NFC
+#define CF_DEFAULTS_ENABLE_HOST_NFC false
+#undef CF_DEFAULTS_ENABLE_MODEM_SIMULATOR
+#define CF_DEFAULTS_ENABLE_MODEM_SIMULATOR false
+// Cuttlefish's audio server needs AF_UNIX SOCK_SEQPACKET.
+#undef CF_DEFAULTS_ENABLE_AUDIO
+#define CF_DEFAULTS_ENABLE_AUDIO false
+// The operator's sockets: macOS has no /run.
+#undef CF_DEFAULTS_WEBRTC_SIG_SERVER_ADDR
+#define CF_DEFAULTS_WEBRTC_SIG_SERVER_ADDR "/tmp/cuttlefish/operator"
+#else
+#define CF_DEFAULTS_ENABLE_TAP_DEVICES "true"
+#endif

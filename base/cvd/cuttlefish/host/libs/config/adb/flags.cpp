@@ -69,10 +69,11 @@ class AdbConfigFlagImpl : public AdbConfigFlag {
 
   Result<void> Process(std::vector<std::string>& args) override {
     // Defaults
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
+    // macOS: vsock is QEMU's vhost-user-vsock with vhost_device_vsock.
     config_.SetModes({AdbMode::VsockHalfTunnel});
 #else
-    // The vsock devices are only configured on Linux for now.
+    // The vsock devices are only configured on Linux and macOS for now.
     config_.SetModes({AdbMode::Tcp});
 #endif
     bool run_adb_connector = !IsRunningInContainer();

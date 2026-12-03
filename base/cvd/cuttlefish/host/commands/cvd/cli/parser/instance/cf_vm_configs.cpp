@@ -103,9 +103,17 @@ using google::protobuf::util::MessageToJsonString;
 static std::string VmManager(const Instance& instance) {
   const auto& vm = instance.vm();
   switch (vm.vmm_case()) {
+#ifdef __APPLE__
+    // crosvm has no Hypervisor.framework backend: QEMU (HVF) is the only VMM.
+    case Vm::VmmCase::kCrosvm:
+      return "crosvm";
+    default:
+      return "qemu_cli";
+#else
     case Vm::VmmCase::kCrosvm:
     default:
       return "crosvm";
+#endif
     case Vm::VmmCase::kGem5:
       return "gem5";
     case Vm::VmmCase::kQemu:
