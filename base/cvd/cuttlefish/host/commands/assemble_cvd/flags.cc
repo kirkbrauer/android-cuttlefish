@@ -1484,8 +1484,15 @@ Result<CuttlefishConfig> InitializeCuttlefishConfiguration(
     bool instance_start_wmediumd = is_first_instance && start_wmediumd;
     instance.set_start_wmediumd_instance(instance_start_wmediumd);
 
+#ifdef __APPLE__
+    // The OpenWrt access point is a crosvm guest image that QEMU on macOS
+    // does not boot. Wi-Fi there is the hwsim radio and wmediumd alone: the
+    // devices' own access points and Wi-Fi Direct groups.
+    if (false) {
+#else
     if (!FLAGS_ap_rootfs_image.empty() && !FLAGS_ap_kernel_image.empty() &&
         const_instance.start_wmediumd_instance()) {
+#endif
       // TODO(264537774): Ubuntu grub modules / grub monoliths cannot be used to
       // boot 64 bit kernel using 32 bit u-boot / grub. Enable this code back
       // after making sure it works across all popular environments if

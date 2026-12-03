@@ -276,11 +276,7 @@
 #undef CF_DEFAULTS_GUEST_HWUI_RENDERER
 #define CF_DEFAULTS_GUEST_HWUI_RENDERER "skiagl"
 // Wi-Fi is a mac80211_hwsim radio on wmediumd (vhost-user, as with crosvm).
-// There is no OpenWrt access point: QEMU cannot run its crosvm-only image.
-#undef CF_DEFAULTS_AP_KERNEL_IMAGE
-#define CF_DEFAULTS_AP_KERNEL_IMAGE ""
-#undef CF_DEFAULTS_AP_ROOTFS_IMAGE
-#define CF_DEFAULTS_AP_ROOTFS_IMAGE ""
+// There is no OpenWrt access point (flags.cc): QEMU does not boot its image.
 // Linux-only host services.
 #undef CF_DEFAULTS_ENABLE_HOST_UWB
 #define CF_DEFAULTS_ENABLE_HOST_UWB false

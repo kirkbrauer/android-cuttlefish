@@ -359,6 +359,7 @@ cf_cc_library(
     srcs = ["openwrt_control_server.cpp"],
     hdrs = ["openwrt_control_server.h"],
     deps = [
+        "//cuttlefish/host/libs/config:ap_boot_flow",
         "//cuttlefish/common/libs/utils:files",
         "//cuttlefish/host/commands/run_cvd/launch:grpc_socket_creator",
         "//cuttlefish/host/libs/config:cuttlefish_config",

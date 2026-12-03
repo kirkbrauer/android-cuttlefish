@@ -26,6 +26,7 @@
 
 #include "cuttlefish/common/libs/utils/files.h"
 #include "cuttlefish/host/commands/run_cvd/launch/grpc_socket_creator.h"
+#include "cuttlefish/host/libs/config/ap_boot_flow.h"
 #include "cuttlefish/host/libs/config/cuttlefish_config.h"
 #include "cuttlefish/host/libs/config/known_paths.h"
 #include "cuttlefish/host/libs/feature/command_source.h"
@@ -72,7 +73,16 @@ class OpenwrtControlServer : public CommandSource {
 
   // SetupFeature
   std::string Name() const override { return "OpenwrtControlServer"; }
-  bool Enabled() const override { return environment_.enable_wifi(); }
+  bool Enabled() const override {
+#ifdef __APPLE__
+    // It controls the OpenWrt access point VM, which macOS does not run
+    // (crosvm-only image): Wi-Fi there is the hwsim radio and wmediumd alone.
+    return environment_.enable_wifi() &&
+           config_.ForDefaultInstance().ap_boot_flow() != APBootFlow::None;
+#else
+    return environment_.enable_wifi();
+#endif
+  }
 
  private:
   std::unordered_set<SetupFeature*> Dependencies() const override { return {}; }
