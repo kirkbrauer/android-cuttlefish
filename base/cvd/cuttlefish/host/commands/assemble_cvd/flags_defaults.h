@@ -275,9 +275,8 @@
   cuttlefish::GpuModeString(cuttlefish::GpuMode::GfxstreamGuestAngle)
 #undef CF_DEFAULTS_GUEST_HWUI_RENDERER
 #define CF_DEFAULTS_GUEST_HWUI_RENDERER "skiagl"
-// Wi-Fi needs wmediumd and a vhost-user mac80211_hwsim device (not yet).
-#undef CF_DEFAULTS_ENABLE_WIFI
-#define CF_DEFAULTS_ENABLE_WIFI false
+// Wi-Fi is a mac80211_hwsim radio on wmediumd (vhost-user, as with crosvm).
+// There is no OpenWrt access point: QEMU cannot run its crosvm-only image.
 #undef CF_DEFAULTS_AP_KERNEL_IMAGE
 #define CF_DEFAULTS_AP_KERNEL_IMAGE ""
 #undef CF_DEFAULTS_AP_ROOTFS_IMAGE

@@ -799,6 +799,14 @@ Result<CuttlefishConfig> InitializeCuttlefishConfiguration(
   bool enable_wifi = std::any_of(enable_wifi_vec.begin(), enable_wifi_vec.end(),
                                  [](bool e) { return e; });
   mutable_env_config.set_enable_wifi(enable_wifi);
+#ifdef __APPLE__
+  // QEMU on macOS has the radio as a generic vhost-user device on wmediumd
+  // (qemu_manager.cpp), so Wi-Fi is mac80211_hwsim there as with crosvm,
+  // not virt_wifi, whenever Wi-Fi is enabled.
+  if (!guest_configs[0].enforce_mac80211_hwsim.has_value()) {
+    tmp_config_obj.set_virtio_mac80211_hwsim(enable_wifi);
+  }
+#endif
 
   mutable_env_config.set_vhost_user_mac80211_hwsim(
       FLAGS_vhost_user_mac80211_hwsim);

@@ -437,7 +437,8 @@ Result<std::vector<MonitorCommand>> QemuManager::StartCommands(
    * guest RAM as a shareable fd to map it ("Failed initializing vhost-user
    * memory map, consider using -object memory-backend-file share=on").
    */
-  if (!instance.vhost_user_vsock() && !instance.vhost_user_block()) {
+  if (!instance.vhost_user_vsock() && !instance.vhost_user_block() &&
+      !config.virtio_mac80211_hwsim()) {
     qemu_cmd.AddParameter("memory-backend-ram,size=", instance.memory_mb(),
                           "M", ",id=vm_ram");
   } else {
@@ -1036,6 +1037,22 @@ Result<std::vector<MonitorCommand>> QemuManager::StartCommands(
                           instance.vsock_guest_cid());
   }
 #endif
+
+  // The Wi-Fi radio: a virtio mac80211_hwsim device (virtio id 29) whose
+  // backend is wmediumd's vhost-user socket, as crosvm's `--vhost-user
+  // mac80211-hwsim` is. QEMU has no device of that type, but its generic
+  // vhost-user device is one for any virtio id: TX and RX queues.
+  if (config.virtio_mac80211_hwsim() &&
+      !config.ForDefaultEnvironment().vhost_user_mac80211_hwsim().empty()) {
+    qemu_cmd.AddParameter("-chardev");
+    qemu_cmd.AddParameter(
+        "socket,id=char_mac80211_hwsim,path=",
+        config.ForDefaultEnvironment().vhost_user_mac80211_hwsim());
+    qemu_cmd.AddParameter("-device");
+    qemu_cmd.AddParameter(
+        "vhost-user-test-device-pci,chardev=char_mac80211_hwsim,virtio-id=29,"
+        "num_vqs=2");
+  }
 
   qemu_cmd.AddParameter("-device");
   qemu_cmd.AddParameter("AC97,audiodev=audio_none");

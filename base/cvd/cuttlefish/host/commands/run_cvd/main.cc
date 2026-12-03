@@ -169,10 +169,10 @@ fruit::Component<> runCvdComponent(
 #ifdef __linux__
       .install(AutoCmd<ModemSimulator>::Component)
       .install(McuComponent)
-      .install(WmediumdServerComponent)
       .install(Ti50EmulatorComponent, instance)
       .install(VhostUserMediaDevicesComponent)
 #endif
+      .install(WmediumdServerComponent)
       .install(CvdallocComponent)
       .install(AdbConfigComponent)
       .install(AdbConfigFragmentComponent)
