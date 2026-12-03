@@ -15,6 +15,8 @@
 
 #include "cuttlefish/host/commands/run_cvd/launch/netsim_server.h"
 
+#include <algorithm>
+
 #include <cstddef>
 #include <optional>
 #include <string>
@@ -152,6 +154,21 @@ class NetsimServer : public CommandSource {
     for (auto const& arg : config_.netsim_args()) {
       netsimd.AddParameter(arg);
     }
+#ifdef __APPLE__
+    // The netsimd that exists on macOS is the Android Emulator's. Two of its
+    // defaults break a Cuttlefish device, so they are not left to
+    // --netsim_args (which `cvd start` of a stopped device does not repeat):
+    // - it shuts down once its first client goes away (--no-shutdown);
+    // - it numbers controllers' addresses from its chip counter, so the first
+    //   controller is 00:00:00:00:00:00, which Android's stack refuses to
+    //   pair with. Its test beacons take the first numbers (--test-beacons).
+    const auto& passed = config_.netsim_args();
+    for (const char* arg : {"--no-shutdown", "--test-beacons", "--no-web-ui"}) {
+      if (std::find(passed.begin(), passed.end(), arg) == passed.end()) {
+        netsimd.AddParameter(arg);
+      }
+    }
+#endif
 
     // Add command for forwarding the HCI port to a vsock server.
     Command hci_vsock_proxy(SocketVsockProxyBinary());
