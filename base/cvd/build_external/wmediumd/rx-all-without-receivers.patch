@@ -1,0 +1,89 @@
+--- a/wmediumd/wmediumd.c	2026-12-02 20:48:52
++++ b/wmediumd/wmediumd.c	2026-12-02 20:48:52
+@@ -770,7 +770,14 @@
+ 
+ /*
+  * Send a data frame to the kernel for reception at a specific radio.
++ */
++/*
++ * Whether the frame being delivered reached the clients that hear every frame
++ * (WMEDIUMD_CTL_RX_ALL_FRAMES): they hear a frame only through a delivery to
++ * a station that has a client. See send_frame_to_rx_all_clients().
+  */
++static bool rx_all_heard;
++
+ static void send_cloned_frame_msg(struct wmediumd *ctx, struct client *src,
+ 				  struct station *dst, u8 *data, int data_len,
+ 				  int rate_idx, int signal, int freq,
+@@ -810,6 +817,7 @@
+ 
+ 	list_for_each_entry_safe(client, tmp, &ctx->clients, list) {
+ 		if (client->flags & WMEDIUMD_CTL_RX_ALL_FRAMES) {
++			rx_all_heard = true;
+ 			if (src == client && !cmsg) {
+ 				struct nlmsghdr *nlh = nlmsg_hdr(msg);
+ 
+@@ -830,6 +838,44 @@
+ 		nlmsg_free(cmsg);
+ }
+ 
++/*
++ * A client that asked for every frame hears one only when it is delivered to
++ * a station with a client of its own. A medium whose other stations have not
++ * sent anything yet (a device's spare radio, no access point on the air)
++ * delivers nothing, so such a client hears nothing: a bridge to another
++ * medium then never sends either, and the two media never meet. Give those
++ * clients the frame anyway, addressed to everyone, except the sender's.
++ */
++static void send_frame_to_rx_all_clients(struct wmediumd *ctx,
++					 struct frame *frame)
++{
++	static const u8 broadcast[ETH_ALEN] = { 0xff, 0xff, 0xff,
++						0xff, 0xff, 0xff };
++	struct client *client, *tmp;
++	struct nl_msg *msg;
++
++	msg = nlmsg_alloc();
++	if (!msg)
++		return;
++	if (genlmsg_put(msg, NL_AUTO_PID, NL_AUTO_SEQ, ctx->family_id, 0,
++			NLM_F_REQUEST, HWSIM_CMD_FRAME, VERSION_NR) == NULL ||
++	    nla_put(msg, HWSIM_ATTR_ADDR_RECEIVER, ETH_ALEN, broadcast) ||
++	    nla_put(msg, HWSIM_ATTR_FRAME, frame->data_len, frame->data) ||
++	    nla_put_u32(msg, HWSIM_ATTR_RX_RATE, 7) ||
++	    nla_put_u32(msg, HWSIM_ATTR_FREQ, frame->freq) ||
++	    nla_put_u32(msg, HWSIM_ATTR_SIGNAL, frame->signal)) {
++		w_logf(ctx, LOG_ERR, "%s: Failed to fill a payload\n", __func__);
++		goto out;
++	}
++	list_for_each_entry_safe(client, tmp, &ctx->clients, list) {
++		if ((client->flags & WMEDIUMD_CTL_RX_ALL_FRAMES) &&
++		    client != frame->sender->client)
++			wmediumd_send_to_client(ctx, client, msg);
++	}
++out:
++	nlmsg_free(msg);
++}
++
+ static void wmediumd_deliver_frame(struct usfstl_job *job)
+ {
+ 	struct wmediumd *ctx = job->data;
+@@ -840,6 +886,7 @@
+ 	u8 *src = frame->sender->addr;
+ 
+ 	list_del(&frame->list);
++	rx_all_heard = false;
+ 
+ 	if (frame->flags & HWSIM_TX_STAT_ACK) {
+ 		/* rx the frame on the dest interface */
+@@ -910,6 +957,10 @@
+ 		set_interference_duration(ctx, frame->sender->index,
+ 					  frame->duration, frame->signal);
+ 
++	if (!rx_all_heard &&
++	    (is_multicast_ether_addr(dest) || (frame->flags & HWSIM_TX_STAT_ACK)))
++		send_frame_to_rx_all_clients(ctx, frame);
++
+ 	send_tx_info_frame_nl(ctx, frame);
+ 
+ 	free(frame);

@@ -8,6 +8,7 @@ git_repository(
     patches = [
         "@//build_external/wmediumd:macos.patch",
         "@//build_external/wmediumd:vhost-user-qemu.patch",
+        "@//build_external/wmediumd:rx-all-without-receivers.patch",
     ],
     remote = "https://android.googlesource.com/platform/external/wmediumd",
 )
