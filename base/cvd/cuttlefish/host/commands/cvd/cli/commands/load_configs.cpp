@@ -95,14 +95,22 @@ Result<CommandRequest> BuildStartCommand(const CommandRequest& request,
 Result<LocalInstanceGroup> CreateGroup(
     InstanceManager& instance_manager, const std::string& base_dir,
     const EnvironmentSpecification& env_spec,
+    const std::vector<unsigned>& instance_nums,
     std::optional<Fd>* out_in_progress_lock) {
   InstanceGroupParams group_params{
       .group_name = env_spec.common().group_name(),
   };
-  for (const auto& instance : env_spec.instances()) {
-    group_params.instances.emplace_back(InstanceParams{
-        .per_instance_name = instance.name(),
-    });
+  CF_EXPECTF(instance_nums.empty() ||
+                 instance_nums.size() ==
+                     static_cast<size_t>(env_spec.instances().size()),
+             "--instance_nums has {} numbers for {} instances",
+             instance_nums.size(), env_spec.instances().size());
+  for (int i = 0; i < env_spec.instances().size(); i++) {
+    InstanceParams params{.per_instance_name = env_spec.instances(i).name()};
+    if (!instance_nums.empty()) {
+      params.instance_id = instance_nums[i];
+    }
+    group_params.instances.emplace_back(std::move(params));
   }
   return CF_EXPECT(instance_manager.CreateInstanceGroup(
       std::move(group_params),
@@ -172,7 +180,7 @@ Result<void> LoadConfigsCommand::Handle(const CommandRequest& request) {
   group_creation_mtx.lock();
   // Don't use CF_EXPECT here or the mutex will be left locked.
   auto group_res = CreateGroup(instance_manager_, flags_.base_dir, env_spec,
-                               &in_progress_lock);
+                               flags_.instance_nums, &in_progress_lock);
   if (group_res.has_value()) {
     // Have to initialize the group_name variable before releasing the mutex.
     group_name = (*group_res).GroupName();

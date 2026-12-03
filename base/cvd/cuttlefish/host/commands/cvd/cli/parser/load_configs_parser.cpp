@@ -36,6 +36,7 @@
 #include "absl/strings/match.h"
 #include "absl/strings/numbers.h"
 #include "absl/strings/str_join.h"
+#include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "android-base/file.h"
 #include "fmt/format.h"
@@ -293,6 +294,26 @@ std::vector<Flag> BuildCvdLoadFlags(LoadFlags& load_flags) {
               return it->second;
             }
             return "";
+          }));
+  flags.emplace_back(
+      Flag::StringFlag("instance_nums")
+          .Help("Comma separated instance numbers for the group's instances, "
+                "in order (as `cvd create --instance_nums`). They fix the "
+                "instances' ports (adb 6520 + n - 1, HCI 7300 + n - 1). "
+                "Empty: the lowest free numbers.")
+          .Setter([&load_flags](absl::string_view arg) -> Result<void> {
+            load_flags.instance_nums.clear();
+            for (absl::string_view num : absl::StrSplit(arg, ',')) {
+              unsigned value = 0;
+              CF_EXPECTF(absl::SimpleAtoi(num, &value) && value > 0,
+                         "Invalid instance number '{}' in --instance_nums",
+                         num);
+              load_flags.instance_nums.push_back(value);
+            }
+            return {};
+          })
+          .Getter([&load_flags]() -> std::string {
+            return absl::StrJoin(load_flags.instance_nums, ",");
           }));
   flags.emplace_back(
       GflagsCompatFlag("base_directory", load_flags.base_dir)

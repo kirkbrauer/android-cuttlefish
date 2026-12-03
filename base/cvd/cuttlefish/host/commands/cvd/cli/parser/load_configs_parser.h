@@ -40,6 +40,8 @@ struct CvdFlags {
 struct LoadFlags {
   std::map<std::string, std::string, std::less<void>> overrides;
   std::string base_dir;
+  // Instance numbers for the group's instances, in order; empty: allocated.
+  std::vector<unsigned> instance_nums;
 };
 
 std::vector<Flag> BuildCvdLoadFlags(LoadFlags& load_flags);
