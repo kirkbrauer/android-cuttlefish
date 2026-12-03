@@ -1,0 +1,20 @@
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+# What wmediumd needs from Linux that macOS lacks, for its vhost-user mode:
+# libnl's netlink message API (wmediumd exchanges hwsim genetlink messages on
+# the virtqueues too, not only on netlink sockets), the Linux UAPI headers it
+# includes (virtio rings, genetlink), <endian.h>, and a replacement for the
+# SysV message queue between its gRPC thread and its event loop. Linux builds
+# use @libnl and the system headers instead; see BUILD.wmediumd.bazel.
+cc_library(
+    name = "darwin_compat",
+    srcs = [
+        "darwin/libnl_compat.c",
+        "darwin/msgq.c",
+    ],
+    hdrs = glob(["darwin/include/**/*.h"]),
+    includes = ["darwin/include"],
+    target_compatible_with = ["@platforms//os:macos"],
+    visibility = ["@wmediumd//:__subpackages__"],
+    deps = ["//linux_headers"],
+)

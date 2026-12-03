@@ -1,0 +1,276 @@
+diff --git a/main.cc b/main.cc
+index 3e0c5f2..d16fc23 100644
+--- a/main.cc
++++ b/main.cc
+@@ -18,8 +18,14 @@
+ 
+ #include <android-base/logging.h>
+ #include <android-base/strings.h>
++#ifdef __linux__
+ #include <sys/eventfd.h>
++#endif
+ #include <sys/msg.h>
++#ifdef __APPLE__
++#include <wmediumd_darwin/msgq.h>
++#endif
++#include <unistd.h>
+ #include <wmediumd/wmediumd.h>
+ #include <wmediumd_server/wmediumd_server.h>
+ 
+@@ -41,13 +47,25 @@ int main(int argc, char* argv[]) {
+     }
+   }
+ 
++#ifdef __linux__
+   int fd = eventfd(0, 0);
++  int server_fd = fd;
++#else
++  // No eventfd: the gRPC thread writes one 8-byte token per request into a
++  // pipe, and the wmediumd event loop reads one token per request.
++  int pipe_fds[2];
++  if (pipe(pipe_fds) != 0) {
++    PLOG(FATAL) << "pipe() failed";
++  }
++  int fd = pipe_fds[0];
++  int server_fd = pipe_fds[1];
++#endif
+   int msq_id = msgget(IPC_PRIVATE, IPC_CREAT | 0666);
+ 
+   std::thread wmediumd_server_thread;
+   if (!grpc_uds_path.empty()) {
+     wmediumd_server_thread =
+-        std::thread(RunWmediumdServer, grpc_uds_path, fd, msq_id);
++        std::thread(RunWmediumdServer, grpc_uds_path, server_fd, msq_id);
+   }
+ 
+   wmediumd_main(wmediumd_args.size(), wmediumd_args.data(), fd, msq_id);
+@@ -58,5 +76,8 @@ int main(int argc, char* argv[]) {
+ 
+   msgctl(msq_id, IPC_RMID, 0);
+   close(fd);
++#ifndef __linux__
++  close(server_fd);
++#endif
+   return 0;
+ }
+\ No newline at end of file
+diff --git a/wmediumd/config.c b/wmediumd/config.c
+index e0317ec..2ea8979 100644
+--- a/wmediumd/config.c
++++ b/wmediumd/config.c
+@@ -22,7 +22,9 @@
+  *	02110-1301, USA.
+  */
+ 
++#ifdef __linux__
+ #include <sys/timerfd.h>
++#endif
+ #include <libconfig.h>
+ #include <string.h>
+ #include <stdlib.h>
+diff --git a/wmediumd/lib/uds.c b/wmediumd/lib/uds.c
+index fc0fe2a..83a1582 100644
+--- a/wmediumd/lib/uds.c
++++ b/wmediumd/lib/uds.c
+@@ -47,6 +47,10 @@ void usfstl_uds_create(const char *path, void (*connected)(int, void *),
+ 	};
+ 
+ 	USFSTL_ASSERT(uds);
++	/* sun_path is 108 bytes on Linux but only 104 on macOS */
++	USFSTL_ASSERT(strlen(path) < sizeof(un.sun_path),
++		      "socket path too long (max %zu): %s",
++		      sizeof(un.sun_path) - 1, path);
+ 	strcpy(uds->name, path);
+ 	uds->data = data;
+ 	uds->connected = connected;
+diff --git a/wmediumd/lib/wallclock.c b/wmediumd/lib/wallclock.c
+index 3fb09ac..1866ded 100644
+--- a/wmediumd/lib/wallclock.c
++++ b/wmediumd/lib/wallclock.c
+@@ -6,10 +6,24 @@
+ #include <stddef.h>
+ #include <stdint.h>
+ #include <time.h>
++#ifdef __APPLE__
++#include <errno.h>
++#include <sys/event.h>
++#else
+ #include <sys/timerfd.h>
++#endif
+ #include <usfstl/sched.h>
+ #include <usfstl/loop.h>
+ 
++#ifdef __APPLE__
++/*
++ * macOS has no timerfd. The wall-clock timer is a kqueue instead, holding a
++ * single one-shot EVFILT_TIMER: the kqueue fd is select()able just like a
++ * timerfd, so it plugs into the usfstl loop the same way.
++ */
++#define USFSTL_WALLCLOCK_TIMER_IDENT 1
++#endif
++
+ void usfstl_sched_wallclock_handle_fd(struct usfstl_loop_entry *entry)
+ {
+ 	struct usfstl_scheduler *sched;
+@@ -17,7 +31,21 @@ void usfstl_sched_wallclock_handle_fd(struct usfstl_loop_entry *entry)
+ 
+ 	sched = container_of(entry, struct usfstl_scheduler, wallclock.entry);
+ 
++#ifdef __APPLE__
++	{
++		struct timespec zero = {};
++		struct kevent ev;
++		int n = kevent(entry->fd, NULL, 0, &ev, 1, &zero);
++
++		(void)v;
++		USFSTL_ASSERT(n >= 0, "kevent() failed (%d)", errno);
++		/* nothing pending: the timer was re-armed in the meantime */
++		if (n == 0)
++			return;
++	}
++#else
+ 	USFSTL_ASSERT_EQ((int)read(entry->fd, &v, sizeof(v)), (int)sizeof(v), "%d");
++#endif
+ 	sched->wallclock.timer_triggered = 1;
+ }
+ 
+@@ -33,7 +61,9 @@ static void usfstl_sched_wallclock_initialize(struct usfstl_scheduler *sched)
+ 
+ void usfstl_sched_wallclock_request(struct usfstl_scheduler *sched, uint64_t time)
+ {
++#ifndef __APPLE__
+ 	struct itimerspec itimer = {};
++#endif
+ 	unsigned int nsec_per_tick = sched->wallclock.nsec_per_tick;
+ 	uint64_t waketime;
+ 
+@@ -44,12 +74,44 @@ void usfstl_sched_wallclock_request(struct usfstl_scheduler *sched, uint64_t tim
+ 
+ 	waketime = sched->wallclock.start + nsec_per_tick * time;
+ 
++#ifdef __APPLE__
++	{
++		struct timespec now = {};
++		struct kevent ev;
++		uint64_t nowns;
++		int64_t delta;
++
++		USFSTL_ASSERT_EQ(clock_gettime(CLOCK_MONOTONIC, &now), 0, "%d");
++		nowns = (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
++		/* like an absolute timerfd, a deadline in the past fires at once */
++		delta = waketime > nowns ? (int64_t)(waketime - nowns) : 1;
++
++		/*
++		 * timerfd_settime() replaces the previous deadline and drops an
++		 * expiry that was not read yet; deleting the old timer (which
++		 * also removes its queued event, if any) gets the same.
++		 */
++		EV_SET(&ev, USFSTL_WALLCLOCK_TIMER_IDENT, EVFILT_TIMER, EV_DELETE,
++		       0, 0, NULL);
++		if (kevent(sched->wallclock.entry.fd, &ev, 1, NULL, 0, NULL))
++			USFSTL_ASSERT_EQ(errno, ENOENT, "%d");
++
++		/* NOTE_CRITICAL: no timer coalescing, wmediumd needs precision */
++		EV_SET(&ev, USFSTL_WALLCLOCK_TIMER_IDENT, EVFILT_TIMER,
++		       EV_ADD | EV_ONESHOT, NOTE_NSECONDS | NOTE_CRITICAL, delta,
++		       NULL);
++		USFSTL_ASSERT_EQ(kevent(sched->wallclock.entry.fd, &ev, 1,
++					NULL, 0, NULL),
++				 0, "%d");
++	}
++#else
+ 	itimer.it_value.tv_sec = waketime / 1000000000;
+ 	itimer.it_value.tv_nsec = waketime % 1000000000;
+ 
+ 	USFSTL_ASSERT_EQ(timerfd_settime(sched->wallclock.entry.fd,
+ 				       TFD_TIMER_ABSTIME, &itimer, NULL),
+ 		       0, "%d");
++#endif
+ }
+ 
+ void usfstl_sched_wallclock_wait(struct usfstl_scheduler *sched)
+@@ -74,7 +136,11 @@ void usfstl_sched_wallclock_init(struct usfstl_scheduler *sched,
+ 	sched->external_request = usfstl_sched_wallclock_request;
+ 	sched->external_wait = usfstl_sched_wallclock_wait;
+ 
++#ifdef __APPLE__
++	sched->wallclock.entry.fd = kqueue();
++#else
+ 	sched->wallclock.entry.fd = timerfd_create(CLOCK_MONOTONIC, 0);
++#endif
+ 	USFSTL_ASSERT(sched->wallclock.entry.fd >= 0);
+ 
+ 	sched->wallclock.entry.handler = usfstl_sched_wallclock_handle_fd;
+diff --git a/wmediumd/wmediumd.c b/wmediumd/wmediumd.c
+index 210f6f9..13eed79 100644
+--- a/wmediumd/wmediumd.c
++++ b/wmediumd/wmediumd.c
+@@ -32,7 +32,9 @@
+ #include <signal.h>
+ #include <math.h>
+ #include <sys/syslog.h>
++#ifdef __linux__
+ #include <sys/timerfd.h>
++#endif
+ #include <errno.h>
+ #include <limits.h>
+ #include <time.h>
+@@ -41,6 +43,9 @@
+ #include <endian.h>
+ #include <pthread.h>
+ #include <sys/msg.h>
++#ifdef __APPLE__
++#include <wmediumd_darwin/msgq.h>
++#endif
+ #include <usfstl/loop.h>
+ #include <usfstl/sched.h>
+ #include <usfstl/schedctrl.h>
+@@ -54,6 +59,11 @@
+ #include "pmsr.h"
+ #include "grpc.h"
+ 
++#if defined(__APPLE__) && !defined(CLOCK_BOOTTIME)
++/* macOS's CLOCK_MONOTONIC keeps counting during sleep, like CLOCK_BOOTTIME */
++#define CLOCK_BOOTTIME CLOCK_MONOTONIC
++#endif
++
+ USFSTL_SCHEDULER(scheduler);
+ 
+ static void wmediumd_deliver_frame(struct usfstl_job *job);
+@@ -2153,6 +2163,22 @@ int wmediumd_main(int argc, char *argv[], int event_fd, int msq_id)
+ 		print_help(EXIT_FAILURE);
+ 	}
+ 
++#ifndef __linux__
++	/*
++	 * Netlink mode drives a Linux host kernel's own mac80211_hwsim; there
++	 * is none here, only guests' virtio hwsim radios over vhost-user.
++	 */
++	if (force_netlink || !vusrv.socket) {
++		fprintf(stderr, "%s: netlink mode (%s) needs a Linux host's "
++			"mac80211_hwsim and is not supported on this platform; "
++			"use vhost-user mode: -u <socket>%s\n", argv[0],
++			force_netlink ? "-n" : "no -u",
++			force_netlink ? " without -n" : "");
++		/* exit() rather than return: main() discards our return value */
++		exit(EXIT_FAILURE);
++	}
++#endif
++
+ 	w_logf(&ctx, LOG_NOTICE, "Input configuration file: %s\n", config_file);
+ 
+ 	INIT_LIST_HEAD(&ctx.stations);
+diff --git a/wmediumd_server/wmediumd_server.cc b/wmediumd_server/wmediumd_server.cc
+index 3c72c01..2617326 100644
+--- a/wmediumd_server/wmediumd_server.cc
++++ b/wmediumd_server/wmediumd_server.cc
+@@ -23,6 +23,9 @@
+ #include <grpcpp/grpcpp.h>
+ #include <grpcpp/health_check_service_interface.h>
+ #include <sys/msg.h>
++#ifdef __APPLE__
++#include <wmediumd_darwin/msgq.h>
++#endif
+ #include <unistd.h>
+ 
+ #include <algorithm>

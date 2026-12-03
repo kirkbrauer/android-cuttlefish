@@ -106,8 +106,13 @@ cc_binary(
         "@grpc//:grpc++",
         "@grpc//:grpc++_reflection",
         "@libconfig",
-        "@libnl",
         "@protobuf",
         ":libwmediumd_server",
-    ],
+    ] + select({
+        # No netlink on macOS: only vhost-user mode is supported there, and
+        # the netlink message API, UAPI headers and SysV msg queue it still
+        # needs come from a small compat library instead of @libnl.
+        "@platforms//os:macos": ["@//build_external/wmediumd:darwin_compat"],
+        "//conditions:default": ["@libnl"],
+    }),
 )
