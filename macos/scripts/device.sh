@@ -37,7 +37,7 @@ env_config() { # device -> JSON for cvd load
   [ -f "$IMAGES/$device/super.img" ] || die "no $device images: make images"
   cat <<JSON
 {
-  "common": {"group_name": "$device", "host_package": "$HOSTPKG"},
+  "common": {"group_name": "$device", "host_package": "$IMAGES/$device"},
   "instances": [{"vm": {"cpus": $cpus, "memory_mb": $memory},
                  "disk": {"default_build": "$IMAGES/$device"}}]
 }

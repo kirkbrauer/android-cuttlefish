@@ -1,14 +1,16 @@
 # Shared settings of the macOS build and run scripts. Sourced, not run.
 #
-# Everything a build makes goes under PREFIX; nothing is installed system-wide.
+# Everything a build makes goes under PREFIX; nothing is installed system-wide. The package has the layout of
+# Linux's cuttlefish-common (the Debian package), and `cvd` substitutes its macOS tools into every host package a
+# device uses: Google's, as `cvd fetch` gets it, runs unchanged.
 #
-#   PREFIX/src/            downloaded sources and build trees (QEMU, rutabaga, Rust crates)
-#   PREFIX/rutabaga/       rutabaga_gfx_ffi (gfxstream for QEMU)
-#   PREFIX/qemu/           QEMU with HVF, rutabaga and vhost-user
-#   PREFIX/gfxlib/         the Android Emulator's graphics libraries (gfxstream backend, ANGLE, MoltenVK)
-#   PREFIX/hostpkg/        the Cuttlefish host package: bin/ (built here), etc/ and usr/ (from Google's)
-#   PREFIX/cuttlefish-common/bin/cvd   the `cvd` to run (cvd insists on this layout)
-#   PREFIX/images/<target>/            guest images from `cvd fetch`
+#   PREFIX/cuttlefish-common/          the package: bin/ (cvd and the host tools), usr/share/ (WebRTC client, Vulkan
+#                                      drivers), qemu -> ../qemu, gfxlib -> ../gfxlib
+#   PREFIX/qemu/                       QEMU with HVF, rutabaga and vhost-user
+#   PREFIX/gfxlib/                     the Android Emulator's graphics libraries (gfxstream backend, ANGLE, MoltenVK)
+#   PREFIX/rutabaga/                   rutabaga_gfx_ffi (gfxstream for QEMU)
+#   PREFIX/src/                        downloaded sources and build trees
+#   PREFIX/images/<device>/            guest images and Google's host package, from `cvd fetch`
 
 set -euo pipefail
 
@@ -19,11 +21,11 @@ FRONTEND_SRC="$REPO_DIR/frontend/src"
 
 PREFIX="${PREFIX:-$HOME/cuttlefish-macos}"
 SRC="$PREFIX/src"
-HOSTPKG="$PREFIX/hostpkg"
+HOSTPKG="$PREFIX/cuttlefish-common"
 QEMU_PREFIX="$PREFIX/qemu"
 GFXLIB="$PREFIX/gfxlib"
 RUTABAGA_PREFIX="$PREFIX/rutabaga"
-CVD_BIN="$PREFIX/cuttlefish-common/bin/cvd"
+CVD_BIN="$HOSTPKG/bin/cvd"
 IMAGES="$PREFIX/images"
 
 # The Android SDK: its emulator package provides the macOS graphics libraries, netsimd, and adb.

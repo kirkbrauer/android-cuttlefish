@@ -69,6 +69,7 @@ cf_cc_library(
     srcs = ["config_utils.cpp"],
     hdrs = ["config_utils.h"],
     deps = [
+        "@android_system_libbase//:file_logging",
         "//cuttlefish/common/libs/utils:contains",
         "//cuttlefish/common/libs/utils:environment",
         "//cuttlefish/common/libs/utils:files",

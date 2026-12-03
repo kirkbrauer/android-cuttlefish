@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "absl/log/log.h"
+#include "android-base/file.h"
 #include "absl/strings/match.h"
 
 #include "cuttlefish/common/libs/utils/contains.h"
@@ -145,12 +146,17 @@ bool UseQemuPrebuilt() {
 
 std::string DefaultQemuBinaryDir() {
 #ifdef __APPLE__
-  // The macOS host package carries its own QEMU (HVF, rutabaga/gfxstream,
-  // vhost-user) in qemu/bin. Another QEMU on PATH, such as Homebrew's, lacks
-  // rutabaga.
-  const std::string bundled = HostBinaryDir() + "/../qemu/bin";
-  if (FileExists(bundled + "/qemu-system-aarch64")) {
-    return bundled;
+  // The macOS package carries its own QEMU (HVF, rutabaga/gfxstream,
+  // vhost-user) in qemu/bin, beside its bin/. Another QEMU on PATH, such as
+  // Homebrew's, lacks rutabaga. The host tools of a fetched package are links
+  // into the macOS package (cvd's substitution), so the real directory of this
+  // executable is that package's bin/; a package of its own has it too.
+  for (const std::string& bin :
+       {android::base::GetExecutableDirectory(), HostBinaryDir()}) {
+    const std::string bundled = bin + "/../qemu/bin";
+    if (FileExists(bundled + "/qemu-system-aarch64")) {
+      return bundled;
+    }
   }
 #endif
   if (UseQemuPrebuilt()) {

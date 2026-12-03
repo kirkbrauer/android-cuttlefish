@@ -73,6 +73,9 @@ Result<void> Substitute(const std::string& target,
   }
 
   // TODO(schuffelen): actually substitute things when migrations are complete
+  // macOS: a fetched host package is a Linux one, so nothing in it may run;
+  // its netsimd and secure_env are replaced like everything else.
+#ifndef __APPLE__
   if (StringFromEnv("CVD_FORCE_SUBSTITUTE").value_or("") != "true") {
     std::string base = android::base::Basename(full_link_name);
     if (base == "netsim" || base == "netsimd" || base == "secure_env") {
@@ -80,6 +83,7 @@ Result<void> Substitute(const std::string& target,
       return {};
     }
   }
+#endif
 
   CF_EXPECT(EnsureDirectoryExists(android::base::Dirname(full_link_name)));
 
@@ -214,6 +218,16 @@ Result<void> HostPackageSubstitution(
       fmt::format("{}/bin/{}", CF_EXPECT(GetCuttlefishCommonDir()), "cvdalloc");
   std::string cvdalloc_name = fmt::format("{}/bin/{}", target_dir, "cvdalloc");
   CF_EXPECT(Substitute(cvdalloc_src, cvdalloc_name));
+
+#ifdef __APPLE__
+  // macOS: every host package a device can use is a Linux one (Google's, as
+  // `cvd fetch` gets it), so this package's macOS build of each tool replaces
+  // it: all of them, always, with or without the Debian marker. This is what
+  // lets stock `cvd fetch` + `cvd create`, and `cvd load` of an @ab build, run.
+  return SubstituteWithFlag(target_dir, host_substitutions.empty()
+                                            ? std::vector<std::string>{"all"}
+                                            : host_substitutions);
+#endif
 
   // [DEVELOPMENT ONLY] Substitute when `--host_substitutions` flag is used.
   if (!host_substitutions.empty()) {

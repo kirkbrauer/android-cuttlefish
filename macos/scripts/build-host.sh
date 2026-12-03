@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# The Cuttlefish host package for macOS, in PREFIX/hostpkg:
+# The Cuttlefish host package for macOS, PREFIX/cuttlefish-common (the layout of Linux's Debian package):
 #
 #   bin/    built here: the host tools of this checkout (Bazel), the vhost-user daemons (cargo), the VHAL,
 #           the WebRTC operator (Go), wmediumd (Bazel); netsimd from the Android Emulator; two shims.
-#   etc/, usr/share/webrtc/certs   data, the same for every host, from Google's own host package: `cvd fetch`
-#           gets it with the images, and fetch-images.sh puts it here.
+#   usr/share/   the WebRTC client of this checkout, and the Vulkan drivers (kosmickrisp) the GPU uses.
 #
-# and PREFIX/cuttlefish-common/bin/cvd, where `cvd` insists on running from.
+# A device runs Google's host package (fetched with its images) with these tools substituted in, as Linux runs it
+# with the Debian package's: its data (etc/) is the same on every host.
 source "$(dirname "$0")/env.sh"
 
 [ -x "$QEMU_PREFIX/bin/qemu-system-aarch64" ] || die "build QEMU first (make qemu)"
@@ -153,9 +153,8 @@ rm -rf "$HOSTPKG/usr/share/webrtc/assets"; mkdir -p "$HOSTPKG/usr/share/webrtc"
 cp -R "$CVD_SRC/cuttlefish/host/frontend/webrtc/html_client" "$HOSTPKG/usr/share/webrtc/assets"
 
 # --- Layout --------------------------------------------------------------------------------------------
-ln -sfn "$QEMU_PREFIX" "$HOSTPKG/qemu"      # assemble_cvd's default QEMU (bin/../qemu/bin)
+ln -sfn "$QEMU_PREFIX" "$HOSTPKG/qemu"      # <package>/bin/../qemu/bin, where assemble_cvd looks for QEMU
 ln -sfn "$GFXLIB" "$HOSTPKG/gfxlib"         # <qemu>/bin/../../gfxlib, where gfxstream's composer finds ANGLE
-mkdir -p "$(dirname "$CVD_BIN")"
-ln -f "$HOSTPKG/bin/cvd" "$CVD_BIN"         # a hard link: cvd resolves symlinks and checks its own path
-ln -sfn "$HOSTPKG/bin/cvd_internal_start" "$(dirname "$CVD_BIN")/cvd_internal_start"
-log "host package installed in $HOSTPKG; cvd is $CVD_BIN"
+rm -rf "$PREFIX/hostpkg"                    # (the layout of earlier versions)
+log "package installed in $HOSTPKG"
+echo "  cvd: $CVD_BIN   (add $HOSTPKG/bin to PATH to use cvd as on Linux)"

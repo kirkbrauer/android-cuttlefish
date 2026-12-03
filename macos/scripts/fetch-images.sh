@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Fetch guest images from Android CI with `cvd fetch`, and the host package's data files with them.
+# Fetch guest images from Android CI with `cvd fetch`, with Google's host package beside them (a device runs it,
+# with this package's macOS tools substituted in).
 #
 #   fetch-images.sh [phone|headunit ...]     (default: both)
 #
@@ -30,17 +31,4 @@ for d in "${devices[@]}"; do
   PATH="$(cvd_path)" "$CVD_BIN" fetch --default_build="$build" --target_directory="$dir"
 done
 
-# Google's host package came with the images. It is a Linux build: only its data files are used (etc/, the
-# WebRTC certificates), which are the same for every host.
-HOST_DATA="$IMAGES/${devices[0]}"
-[ -d "$HOST_DATA/etc" ] || die "no host package data in $HOST_DATA"
-log "host package data files from $HOST_DATA"
-rm -rf "$HOSTPKG/etc"; cp -R "$HOST_DATA/etc" "$HOSTPKG/etc"
-# The Debian package's marker would make cvd swap our binaries for /usr/lib/cuttlefish-common's.
-if [ -f "$HOSTPKG/etc/debian_substitution_marker" ]; then
-  mv "$HOSTPKG/etc/debian_substitution_marker" "$HOSTPKG/etc/debian_substitution_marker.disabled"
-fi
-if [ -d "$HOST_DATA/usr/share/webrtc/certs" ]; then
-  rm -rf "$HOSTPKG/usr/share/webrtc/certs"; cp -R "$HOST_DATA/usr/share/webrtc/certs" "$HOSTPKG/usr/share/webrtc/"
-fi
 log "images in $IMAGES"
