@@ -1,0 +1,10 @@
+[package]
+name = "epoll"
+version = "4.4.0"
+edition = "2021"
+description = "macOS kqueue-backed drop-in replacement for the epoll crate (subset used by vhost-device-vsock)"
+license = "MIT"
+
+[dependencies]
+libc = "0.2"
+bitflags = "2"

@@ -1,0 +1,603 @@
+diff --git a/hw/display/edid-generate.c b/hw/display/edid-generate.c
+index 2cb8196..e9afa56 100644
+--- a/hw/display/edid-generate.c
++++ b/hw/display/edid-generate.c
+@@ -210,14 +210,25 @@ static void edid_desc_text(uint8_t *desc, uint8_t type,
+     size_t len;
+ 
+     edid_desc_type(desc, type);
+-    memset(desc + 5, ' ', 13);
++    memset(desc + 5, ' ', EDID_DESC_TEXT_LENGTH);
+ 
++    /*
++     * The text field is bytes 5..17 of the 18-byte descriptor, so 13 bytes.
++     * E-EDID terminates a string shorter than the field with 0x0a and pads the
++     * rest with 0x20; a string that fills all 13 needs no terminator. Writing
++     * the terminator unconditionally is what forced truncation to 12, which
++     * silently dropped the last character of a name the field can hold exactly
++     * -- and a guest that derives a display identity from this string would
++     * then compute a different one than the VMM intended.
++     */
+     len = strlen(text);
+-    if (len > 12) {
+-        len = 12;
++    if (len > EDID_DESC_TEXT_LENGTH) {
++        len = EDID_DESC_TEXT_LENGTH;
+     }
+     memcpy(desc + 5, text, len);
+-    desc[5 + len] = '\n';
++    if (len < EDID_DESC_TEXT_LENGTH) {
++        desc[5 + len] = '\n';
++    }
+ }
+ 
+ static void edid_desc_ranges(uint8_t *desc)
+diff --git a/hw/display/virtio-gpu-base.c b/hw/display/virtio-gpu-base.c
+index 270fbaa..670b0d6 100644
+--- a/hw/display/virtio-gpu-base.c
++++ b/hw/display/virtio-gpu-base.c
+@@ -16,6 +16,7 @@
+ #include "hw/virtio/virtio-gpu.h"
+ #include "migration/blocker.h"
+ #include "qapi/error.h"
++#include "qemu/ctype.h"
+ #include "qemu/error-report.h"
+ #include "hw/display/edid.h"
+ #include "trace.h"
+@@ -75,6 +76,20 @@ virtio_gpu_base_generate_edid(VirtIOGPUBase *g, int scanout,
+         }
+     }
+ 
++    /*
++     * The device-wide edid-name/edid-vendor take precedence over the per-output
++     * name, which doubles as the console label. Guests can derive a stable
++     * display identity from the EDID -- Android hashes the product name and
++     * folds in the PNP ID -- so an image provisioned against a different VMM
++     * may require both to match.
++     */
++    if (g->conf.edid_name) {
++        info.name = g->conf.edid_name;
++    }
++    if (g->conf.edid_vendor) {
++        info.vendor = g->conf.edid_vendor;
++    }
++
+     edid->size = cpu_to_le32(sizeof(edid->edid));
+     qemu_edid_generate(edid->edid, sizeof(edid->edid), &info);
+ }
+@@ -195,6 +210,28 @@ virtio_gpu_base_device_realize(DeviceState *qdev,
+         return false;
+     }
+ 
++    if (g->conf.edid_name &&
++        strlen(g->conf.edid_name) > EDID_NAME_MAX_LENGTH) {
++        error_setg(errp, "invalid edid-name '%s' > %d", g->conf.edid_name,
++                   EDID_NAME_MAX_LENGTH);
++        return false;
++    }
++    /*
++     * Reject a malformed vendor rather than letting qemu_edid_generate() fall
++     * back to its default: the caller is setting this precisely because the
++     * guest derives a display identity from it, so a silent fallback would
++     * produce a valid-looking EDID carrying the wrong identity.
++     */
++    if (g->conf.edid_vendor) {
++        const char *v = g->conf.edid_vendor;
++        if (strlen(v) != 3 || !qemu_isupper(v[0]) || !qemu_isupper(v[1]) ||
++            !qemu_isupper(v[2])) {
++            error_setg(errp, "invalid edid-vendor '%s': must be three "
++                       "upper-case letters (a PNP ID)", v);
++            return false;
++        }
++    }
++
+     g->enabled_output_bitmask = 1;
+ 
+     g->req_state[0].width = g->conf.xres;
+diff --git a/hw/virtio/vhost-user.c b/hw/virtio/vhost-user.c
+index 2881cec..094ff70 100644
+--- a/hw/virtio/vhost-user.c
++++ b/hw/virtio/vhost-user.c
+@@ -1502,9 +1502,28 @@ static int vhost_user_set_vring_kick(struct vhost_dev *dev,
+     if (file->fd != -1) {
+         uint64_t val = 1;
+         ssize_t nwritten;
++        /*
++         * file->fd is event_notifier_get_fd(), the notifier's *read* descriptor.
++         * With an eventfd backing that is also the write descriptor, so writing
++         * to it works. Where EventNotifier falls back to a pipe -- macOS, which
++         * has no eventfd(2) -- it is the read end and write() fails with EBADF,
++         * aborting startup as "vhost_set_vring_kick failed: Bad file
++         * descriptor". Resolve the matching notifier and use its write
++         * descriptor, which is the same fd in the eventfd case.
++         */
++        int wfd = file->fd;
++        VirtQueue *vq = virtio_get_queue(dev->vdev, dev->vq_index + file->index);
++
++        if (vq) {
++            EventNotifier *notifier = virtio_queue_get_host_notifier(vq);
++
++            if (notifier && event_notifier_get_fd(notifier) == file->fd) {
++                wfd = event_notifier_get_wfd(notifier);
++            }
++        }
+ 
+         do {
+-            nwritten = write(file->fd, &val, sizeof(val));
++            nwritten = write(wfd, &val, sizeof(val));
+         } while (nwritten < 0 && errno == EINTR);
+ 
+         if (nwritten < 0 && errno != EAGAIN /* back-end can already read */) {
+diff --git a/include/hw/display/edid.h b/include/hw/display/edid.h
+index 91c0a42..5fc5908 100644
+--- a/include/hw/display/edid.h
++++ b/include/hw/display/edid.h
+@@ -1,7 +1,13 @@
+ #ifndef EDID_H
+ #define EDID_H
+ 
+-#define EDID_NAME_MAX_LENGTH 12
++/*
++ * Text in an 18-byte EDID descriptor occupies bytes 5..17, so 13 bytes. A
++ * string shorter than that is terminated with 0x0a, which is why a name needing
++ * a terminator is limited to 12.
++ */
++#define EDID_DESC_TEXT_LENGTH 13
++#define EDID_NAME_MAX_LENGTH EDID_DESC_TEXT_LENGTH
+ 
+ typedef struct qemu_edid_info {
+     const char *vendor; /* http://www.uefi.org/pnp_id_list */
+diff --git a/include/hw/virtio/virtio-gpu.h b/include/hw/virtio/virtio-gpu.h
+index 220231e..88e622d 100644
+--- a/include/hw/virtio/virtio-gpu.h
++++ b/include/hw/virtio/virtio-gpu.h
+@@ -133,6 +133,16 @@ struct virtio_gpu_base_conf {
+     uint32_t yres;
+     uint64_t hostmem;
+     VirtIOGPUOutputList *outputs;
++    /*
++     * EDID identity for every output, overriding qemu's defaults of "RHT" and
++     * "QEMU Monitor". Guests can derive a stable display identity from these --
++     * Android hashes the product name and folds in the PNP ID -- so an image
++     * provisioned against another VMM may require specific values. The
++     * per-output "name" is also settable, but it doubles as the console label;
++     * these apply to the EDID alone.
++     */
++    char *edid_vendor;
++    char *edid_name;
+ };
+ 
+ struct virtio_gpu_ctrl_command {
+@@ -176,7 +186,9 @@ struct VirtIOGPUBaseClass {
+     DEFINE_PROP_BIT("edid", _state, _conf.flags, \
+                     VIRTIO_GPU_FLAG_EDID_ENABLED, true), \
+     DEFINE_PROP_UINT32("xres", _state, _conf.xres, 1280), \
+-    DEFINE_PROP_UINT32("yres", _state, _conf.yres, 800)
++    DEFINE_PROP_UINT32("yres", _state, _conf.yres, 800), \
++    DEFINE_PROP_STRING("edid-vendor", _state, _conf.edid_vendor), \
++    DEFINE_PROP_STRING("edid-name", _state, _conf.edid_name)
+ 
+ typedef struct VGPUDMABuf {
+     QemuDmaBuf *buf;
+diff --git a/qapi/ui.json b/qapi/ui.json
+index b2c42a7..27032de 100644
+--- a/qapi/ui.json
++++ b/qapi/ui.json
+@@ -1517,6 +1517,9 @@
+ #
+ # @dbus: Start a D-Bus service for the display.  (Since 7.0)
+ #
++# @rawfb: Write the display to a unix socket as an uncompressed
++#     framebuffer, for an external encoder or streamer.  (Since 11.1)
++#
+ # Since: 2.12
+ ##
+ { 'enum'    : 'DisplayType',
+@@ -1529,7 +1532,8 @@
+     { 'name': 'curses', 'if': 'CONFIG_CURSES' },
+     { 'name': 'cocoa', 'if': 'CONFIG_COCOA' },
+     { 'name': 'spice-app', 'if': 'CONFIG_SPICE' },
+-    { 'name': 'dbus', 'if': 'CONFIG_DBUS_DISPLAY' }
++    { 'name': 'dbus', 'if': 'CONFIG_DBUS_DISPLAY' },
++    { 'name': 'rawfb' }
+   ]
+ }
+ 
+@@ -1567,10 +1571,26 @@
+       'egl-headless': { 'type': 'DisplayEGLHeadless',
+                         'if': 'CONFIG_OPENGL' },
+       'dbus': { 'type': 'DisplayDBus', 'if': 'CONFIG_DBUS_DISPLAY' },
+-      'sdl': { 'type': 'DisplaySDL', 'if': 'CONFIG_SDL' }
++      'sdl': { 'type': 'DisplaySDL', 'if': 'CONFIG_SDL' },
++      'rawfb': { 'type': 'DisplayRawFb' }
+   }
+ }
+ 
++##
++# @DisplayRawFb:
++#
++# Raw framebuffer output to a unix socket.  When the guest display
++# changes, a small fixed header followed by the uncompressed pixel
++# data is written to the socket.  Intended for feeding an external
++# encoder or streamer that cannot use a platform windowing system.
++#
++# @path: unix socket to connect to.  Required.
++#
++# Since: 11.1
++##
++{ 'struct'  : 'DisplayRawFb',
++  'data'    : { 'path' : 'str' } }
++
+ ##
+ # @query-display-options:
+ #
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+index 3751be3..9c5cf54 100644
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -94,6 +94,17 @@ static void cocoa_switch(DisplayChangeListener *dcl,
+     .dpy_mouse_set = cocoa_mouse_set,
+     .dpy_cursor_define = cocoa_cursor_define,
+ };
++/* Milliseconds between display refreshes.
++ *
++ * The Cocoa backend is the only display backend that never sets
++ * dcl.update_interval, so it silently inherits
++ * GUI_REFRESH_INTERVAL_DEFAULT (30 ms) and caps the window at ~33 fps no matter
++ * how fast the guest renders -- sdl2, gtk, vnc and spice all pick their own.
++ * 16 ms tracks a 60 Hz display, matching sdl2's SDL2_REFRESH_INTERVAL_BUSY of
++ * 10 ms in spirit while staying conservative about blit cost.
++ */
++#define COCOA_REFRESH_INTERVAL 16
++
+ static DisplayChangeListener dcl;
+ static QKbdState *kbd;
+ static int cursor_hide = 1;
+@@ -1978,6 +1989,8 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
+     QemuCocoaAppController *controller = [[QemuCocoaAppController alloc] init];
+     [NSApp setDelegate:controller];
+ 
++    dcl.update_interval = COCOA_REFRESH_INTERVAL;
++
+     /* if fullscreen mode is to be used */
+     if (opts->has_full_screen && opts->full_screen) {
+         [[cocoaView window] toggleFullScreen: nil];
+diff --git a/ui/egl-helpers.c b/ui/egl-helpers.c
+index d689f18..dde8580 100644
+--- a/ui/egl-helpers.c
++++ b/ui/egl-helpers.c
+@@ -528,7 +528,10 @@ EGLDisplay qemu_egl_get_display(EGLNativeDisplayType native,
+     /* In practise any EGL 1.5 implementation would support the EXT extension */
+     if (epoxy_has_egl_extension(NULL, "EGL_EXT_platform_base")) {
+         if (platform != 0) {
+-            dpy = eglGetPlatformDisplayEXT(platform, native, NULL);
++            /* On macOS/ANGLE, EGLNativeDisplayType is an int while
++             * eglGetPlatformDisplayEXT takes a void *. */
++            dpy = eglGetPlatformDisplayEXT(platform, (void *)(uintptr_t)native,
++                                           NULL);
+         }
+     }
+ 
+diff --git a/ui/meson.build b/ui/meson.build
+index d345f6c..a3baf63 100644
+--- a/ui/meson.build
++++ b/ui/meson.build
+@@ -54,6 +54,7 @@ libui = static_library('qemuui', libui_sources + genh,
+ ui = declare_dependency(objects: libui.extract_all_objects(recursive: false), dependencies: [pixman])
+ system_ss.add(png)
+ system_ss.add(files(
++  'rawfb.c',
+   'input-barrier.c',
+   'input.c',
+   'ui-hmp-cmds.c',
+diff --git a/ui/rawfb.c b/ui/rawfb.c
+new file mode 100644
+index 0000000..6464842
+--- /dev/null
++++ b/ui/rawfb.c
+@@ -0,0 +1,305 @@
++/*
++ * Raw framebuffer display backend.
++ *
++ * Writes the guest display to a unix socket as an uncompressed framebuffer:
++ * a fixed 32-byte header followed by the pixel data, once per refresh.
++ *
++ * The motivation is streaming on hosts where the usual paths do not apply.
++ * Cuttlefish's WebRTC streamer normally obtains frames by running a Wayland
++ * compositor that the guest connects to, which requires the VMM to expose a
++ * Wayland socket to the guest -- crosvm's --wayland-sock. QEMU has no
++ * equivalent, so on QEMU the streamer has no frame source at all. The other
++ * GL-capable backends (dbus, spice, egl-headless) either need a session bus or
++ * a full protocol stack on the host; this backend needs only a socket, and the
++ * consumer needs only to understand the header below.
++ *
++ * Deliberately simple: full frames, no damage tracking, no compression. The
++ * consumer is expected to be a local encoder, so the cost is a memcpy per
++ * frame rather than a wire protocol. Damage rectangles from dpy_gfx_update are
++ * accumulated only as a dirty flag -- sending a partial frame would require the
++ * consumer to keep its own surface, which is exactly the complexity this avoids.
++ *
++ * Copyright (c) 2026
++ *
++ * This work is licensed under the terms of the GNU GPL, version 2 or later.
++ * See the COPYING file in the top-level directory.
++ */
++
++#include "qemu/osdep.h"
++
++#include <sys/socket.h>
++#include <sys/un.h>
++
++#include "qemu/bswap.h"
++#include "qemu/cutils.h"
++#include "qemu/error-report.h"
++#include "qemu/main-loop.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "ui/console.h"
++
++#define RAWFB_MAGIC   0x52465831  /* "RFX1" */
++#define RAWFB_VERSION 1
++
++/*
++ * Wire header, little-endian, 32 bytes. Fixed size so the consumer can read it
++ * in one go and know exactly how many pixel bytes follow.
++ */
++typedef struct QEMU_PACKED RawFbHeader {
++    uint32_t magic;
++    uint32_t version;
++    uint32_t display;      /* display index, for multi-head */
++    uint32_t width;
++    uint32_t height;
++    uint32_t stride;       /* bytes per row, may exceed width * bpp */
++    uint32_t fourcc;       /* DRM fourcc, e.g. DRM_FORMAT_XRGB8888 */
++    uint32_t size;         /* pixel bytes following this header */
++} RawFbHeader;
++
++/*
++ * One connection, shared by every console. The consumer accepts a single client
++ * and demultiplexes on the header's display field; opening a second connection
++ * would sit unaccepted in the listen backlog and the first blocking write to it
++ * would stall qemu's main loop before the guest ever runs.
++ */
++typedef struct RawFbConn {
++    int fd;                /* connected socket, or -1 once dropped */
++    char *path;
++    bool warned;           /* rate-limit the write-failure message */
++    uint32_t frames;
++} RawFbConn;
++
++typedef struct RawFbDisplay {
++    DisplayChangeListener dcl;
++    DisplaySurface *ds;
++    RawFbConn *conn;       /* shared */
++    uint32_t display;
++    bool dirty;
++} RawFbDisplay;
++
++/* Milliseconds between frames. Matches the 60 Hz other backends target. */
++#define RAWFB_REFRESH_INTERVAL 16
++
++static int rawfb_connect(const char *path)
++{
++    struct sockaddr_un addr;
++    int fd;
++
++    if (strlen(path) >= sizeof(addr.sun_path)) {
++        error_report("rawfb: socket path too long (max %zu): %s",
++                     sizeof(addr.sun_path) - 1, path);
++        return -1;
++    }
++
++    fd = socket(AF_UNIX, SOCK_STREAM, 0);
++    if (fd < 0) {
++        error_report("rawfb: socket: %s", strerror(errno));
++        return -1;
++    }
++
++    memset(&addr, 0, sizeof(addr));
++    addr.sun_family = AF_UNIX;
++    pstrcpy(addr.sun_path, sizeof(addr.sun_path), path);
++
++    if (connect(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
++        error_report("rawfb: connect(%s): %s", path, strerror(errno));
++        close(fd);
++        return -1;
++    }
++
++    /* Blocking writes: a slow consumer throttles the frame rate rather than
++     * silently dropping frames mid-buffer, which would desync the stream. */
++    return fd;
++}
++
++/* Write exactly len bytes, retrying short writes. */
++static bool rawfb_write_all(RawFbConn *c, const void *buf, size_t len)
++{
++    const uint8_t *p = buf;
++
++    while (len > 0) {
++        ssize_t n = write(c->fd, p, len);
++        if (n < 0) {
++            if (errno == EINTR) {
++                continue;
++            }
++            if (!c->warned) {
++                error_report("rawfb: write: %s (further errors suppressed)",
++                             strerror(errno));
++                c->warned = true;
++            }
++            return false;
++        }
++        if (n == 0) {
++            return false;
++        }
++        p += n;
++        len -= n;
++    }
++    return true;
++}
++
++static void rawfb_send_frame(RawFbDisplay *d)
++{
++    RawFbHeader hdr;
++    uint32_t width, height, stride;
++    void *data;
++
++    if (d->conn->fd < 0 || !d->ds) {
++        return;
++    }
++
++    /*
++     * Skip a console the guest is not scanning out to.
++     *
++     * qemu gives every head a surface as soon as the device is created, so with
++     * max_outputs > 1 the unused heads carry a placeholder at qemu's default
++     * geometry (640x480) rather than nothing at all. Sending those is actively
++     * harmful: a consumer that sizes a stream from the frames it receives sees
++     * the geometry flip between the real display and the placeholder, and any
++     * coordinate mapping derived from the stream size is then wrong by the
++     * ratio between them.
++     *
++     * surface_is_placeholder() is exactly the "nothing real here yet" flag
++     * qemu_create_placeholder_surface() sets, so this drops the synthetic
++     * surfaces while passing every genuine scanout through.
++     */
++    if (surface_is_placeholder(d->ds)) {
++        return;
++    }
++
++    width  = surface_width(d->ds);
++    height = surface_height(d->ds);
++    stride = surface_stride(d->ds);
++    data   = surface_data(d->ds);
++
++    if (!data || !width || !height) {
++        return;
++    }
++
++    hdr.magic   = cpu_to_le32(RAWFB_MAGIC);
++    hdr.version = cpu_to_le32(RAWFB_VERSION);
++    hdr.display = cpu_to_le32(d->display);
++    hdr.width   = cpu_to_le32(width);
++    hdr.height  = cpu_to_le32(height);
++    hdr.stride  = cpu_to_le32(stride);
++    hdr.fourcc  = cpu_to_le32(qemu_pixman_to_drm_format(surface_format(d->ds)));
++    hdr.size    = cpu_to_le32(stride * height);
++    d->conn->frames++;
++
++    if (!rawfb_write_all(d->conn, &hdr, sizeof(hdr)) ||
++        !rawfb_write_all(d->conn, data, stride * height)) {
++        error_report("rawfb: dropping connection after %u frames",
++                     d->conn->frames);
++        /*
++         * The consumer went away. Drop the connection rather than blocking the
++         * VM on a dead socket; the guest keeps running headless.
++         */
++        close(d->conn->fd);
++        d->conn->fd = -1;
++    }
++}
++
++static void rawfb_gfx_update(DisplayChangeListener *dcl,
++                             int x, int y, int w, int h)
++{
++    RawFbDisplay *d = container_of(dcl, RawFbDisplay, dcl);
++    d->dirty = true;
++}
++
++static void rawfb_gfx_switch(DisplayChangeListener *dcl,
++                             DisplaySurface *new_surface)
++{
++    RawFbDisplay *d = container_of(dcl, RawFbDisplay, dcl);
++
++    d->ds = new_surface;
++    /* Geometry may have changed, so the consumer needs a full frame. */
++    d->dirty = true;
++}
++
++static void rawfb_refresh(DisplayChangeListener *dcl)
++{
++    RawFbDisplay *d = container_of(dcl, RawFbDisplay, dcl);
++
++    qemu_console_hw_update(dcl->con);
++
++    if (d->dirty) {
++        d->dirty = false;
++        rawfb_send_frame(d);
++    }
++}
++
++static const DisplayChangeListenerOps rawfb_ops = {
++    .dpy_name       = "rawfb",
++    .dpy_refresh    = rawfb_refresh,
++    .dpy_gfx_update = rawfb_gfx_update,
++    .dpy_gfx_switch = rawfb_gfx_switch,
++};
++
++static void rawfb_display_init(DisplayState *ds, DisplayOptions *o)
++{
++    RawFbDisplay *d;
++    RawFbConn *conn;
++    QemuConsole *con;
++    int idx;
++    int registered = 0;
++
++    assert(o->type == DISPLAY_TYPE_RAWFB);
++
++    if (!o->u.rawfb.path) {
++        error_report("rawfb: a socket path is required "
++                     "(-display rawfb,path=/path/to/socket)");
++        exit(1);
++    }
++
++    /*
++     * Register on every graphical console, not just the first. A multi-display
++     * guest scans out to one console per display, and a consumer that only ever
++     * sees console 0 leaves the others permanently blank -- while still being
++     * told they exist. Each console gets its own connection so the header's
++     * display index identifies the source unambiguously.
++     */
++    conn = g_new0(RawFbConn, 1);
++    conn->path = g_strdup(o->u.rawfb.path);
++    conn->fd = rawfb_connect(conn->path);
++    if (conn->fd < 0) {
++        error_report("rawfb: could not connect to %s", conn->path);
++        exit(1);
++    }
++
++    for (idx = 0; (con = qemu_console_lookup_by_index(idx)) != NULL; idx++) {
++        if (!qemu_console_is_graphic(con)) {
++            continue;
++        }
++
++        d = g_new0(RawFbDisplay, 1);
++        d->conn = conn;
++        /*
++         * Number displays by their position among the *graphical* consoles, not
++         * by console index: a serial or VC console occupying a lower index would
++         * otherwise shift every display number and the consumer would attribute
++         * frames to the wrong display.
++         */
++        d->display = registered;
++        d->dcl.update_interval = RAWFB_REFRESH_INTERVAL;
++        qemu_console_register_listener(con, &d->dcl, &rawfb_ops);
++        registered++;
++    }
++
++    if (registered == 0) {
++        error_report("rawfb: no graphical console available");
++        exit(1);
++    }
++}
++
++static QemuDisplay qemu_display_rawfb = {
++    .type = DISPLAY_TYPE_RAWFB,
++    .init = rawfb_display_init,
++};
++
++static void register_rawfb(void)
++{
++    qemu_display_register(&qemu_display_rawfb);
++}
++
++type_init(register_rawfb);

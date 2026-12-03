@@ -1,0 +1,44 @@
+/*
+ * Copyright (C) 2024 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+// Reconstructed from the serialized FileDescriptorProto embedded in the guest's
+// android.hardware.automotive.vehicle@V4-cf-service binary. This is the schema
+// the running image actually uses; AOSP main publishes an older, smaller version.
+// See docs/VHAL-WIRE-PROTOCOL.md.
+
+syntax = "proto3";
+
+package android.hardware.automotive.vehicle.proto;
+
+option go_package = "github.com/cuttlefish-macos/vhal-server/gen/vehicle";
+
+import "android/hardware/automotive/vehicle/VehiclePropertyAccess.proto";
+import "android/hardware/automotive/vehicle/HasSupportedValueInfo.proto";
+
+message VehicleAreaConfig {
+    int32 area_id = 1;
+    int32 min_int32_value = 2;
+    int32 max_int32_value = 3;
+    int64 min_int64_value = 4;
+    int64 max_int64_value = 5;
+    float min_float_value = 6;
+    float max_float_value = 7;
+    repeated int64 supported_enum_values = 8;
+    VehiclePropertyAccess access = 9;
+    bool support_variable_update_rate = 10;
+    HasSupportedValueInfo has_supported_value_info = 11;
+}
+

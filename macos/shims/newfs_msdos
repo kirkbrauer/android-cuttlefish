@@ -1,0 +1,85 @@
+#!/bin/sh
+# newfs_msdos shim for macOS.
+#
+# Cuttlefish calls newfs_msdos with the FreeBSD/Linux flag set to format a FAT
+# filesystem into a plain FILE. macOS's /sbin/newfs_msdos cannot do that: it
+# always attempts device ioctls and fails with
+#   "Inappropriate ioctl for device: <file>: Cannot get partition offset"
+# It also prepends /dev/ to any argument that contains no slash.
+#
+# So attach the file as a raw block device with hdiutil, format that, and detach.
+# Also drop the flags macOS lacks, or which force a device query:
+#   -C <size>  create the file        (we require it to exist already)
+#   -@ <off>   format at an offset    (the caller splices the result instead)
+#   -o <n>     hidden sectors         -> "Cannot get partition offset"
+#   -h, -u     heads / sectors-per-track -> same problem
+#
+# Everything else (-F, -m, -c, -S, -s) passes through unchanged.
+set -eu
+
+args=""
+image=""
+# 0 = next arg is an operand, 1 = keep it with the flag, 2 = drop it with the flag
+take_next=0
+csize=""
+prev=""
+
+for a in "$@"; do
+    if [ "$prev" = "-C" ]; then csize="$a"; fi
+    prev="$a"
+    if [ "$take_next" = 1 ]; then
+        args="$args $a"
+        take_next=0
+        continue
+    fi
+    if [ "$take_next" = 2 ]; then
+        take_next=0
+        continue
+    fi
+    case "$a" in
+        # flags macOS lacks or which force a device query: drop flag AND value
+        -C|-@|-o|-h|-u) take_next=2 ;;
+        # every other value-taking flag: keep both
+        -F|-m|-c|-S|-s|-a|-b|-e|-i|-k|-n|-r|-v|-I|-O|-P|-B|-f) args="$args $a"; take_next=1 ;;
+        # valueless flags
+        -*) args="$args $a" ;;
+        *)  image="$a" ;;
+    esac
+done
+
+if [ -z "$image" ]; then
+    echo "newfs_msdos shim: no image file given" >&2
+    exit 1
+fi
+# -C <size>: FreeBSD semantics = create the image file at that size (K/M/G suffix).
+if [ -n "$csize" ]; then
+    case "$csize" in
+        *[Kk]) bytes=$(( ${csize%[Kk]} * 1024 )) ;;
+        *[Mm]) bytes=$(( ${csize%[Mm]} * 1048576 )) ;;
+        *[Gg]) bytes=$(( ${csize%[Gg]} * 1073741824 )) ;;
+        *)     bytes=$csize ;;
+    esac
+    : > "$image"
+    dd if=/dev/null of="$image" bs=1 count=0 seek="$bytes" 2>/dev/null
+fi
+if [ ! -f "$image" ]; then
+    echo "newfs_msdos shim: '$image' does not exist and no -C size was given" >&2
+    exit 1
+fi
+
+dev=$(hdiutil attach -imagekey diskimage-class=CRawDiskImage -nomount "$image" \
+      | awk 'NR==1 {print $1}')
+if [ -z "$dev" ]; then
+    echo "newfs_msdos shim: hdiutil could not attach '$image'" >&2
+    exit 1
+fi
+
+# shellcheck disable=SC2086  # $args is a deliberately word-split flag list
+if /sbin/newfs_msdos $args "$dev"; then
+    status=0
+else
+    status=$?
+fi
+
+hdiutil detach "$dev" >/dev/null 2>&1 || true
+exit "$status"

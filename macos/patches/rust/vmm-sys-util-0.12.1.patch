@@ -1,0 +1,1389 @@
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2026-08-28 09:56:47
++++ b/Cargo.toml	2026-08-28 09:56:47
+@@ -50,5 +50,5 @@
+     "serde_derive",
+ ]
+ 
+-[target."cfg(any(target_os = \"linux\", target_os = \"android\"))".dependencies.bitflags]
++[target."cfg(any(target_os = \"linux\", target_os = \"android\", target_os = \"macos\"))".dependencies.bitflags]
+ version = "1.0"
+diff -ruN a/src/lib.rs b/src/lib.rs
+--- a/src/lib.rs	2026-08-28 09:56:47
++++ b/src/lib.rs	2026-08-28 09:56:48
+@@ -12,6 +12,11 @@
+ #[cfg(any(target_os = "linux", target_os = "android"))]
+ pub use crate::linux::*;
+ 
++#[cfg(target_os = "macos")]
++mod macos;
++#[cfg(target_os = "macos")]
++pub use crate::macos::*;
++
+ #[cfg(unix)]
+ mod unix;
+ #[cfg(unix)]
+diff -ruN a/src/macos/epoll.rs b/src/macos/epoll.rs
+--- a/src/macos/epoll.rs	1969-12-31 19:00:00
++++ b/src/macos/epoll.rs	2026-08-28 09:56:47
+@@ -0,0 +1,382 @@
++// Copyright 2026 - macOS port of vmm-sys-util's epoll module.
++// SPDX-License-Identifier: BSD-3-Clause
++
++//! Structs and functions for working with epoll, implemented over kqueue.
++//!
++//! macOS has no epoll. This module reimplements the subset of the epoll API
++//! that `vhost-user-backend` and `vhost-device-vsock` actually use, on top of
++//! kqueue:
++//!
++//! | epoll                | kqueue                                   |
++//! |----------------------|------------------------------------------|
++//! | `epoll_create1`      | `kqueue()`                               |
++//! | `EPOLLIN`            | `EVFILT_READ`                            |
++//! | `EPOLLOUT`           | `EVFILT_WRITE`                           |
++//! | `EPOLL_CTL_ADD/MOD`  | `EV_ADD` (idempotent, so MOD == ADD)     |
++//! | `EPOLL_CTL_DEL`      | `EV_DELETE` on both filters              |
++//! | `epoll_wait`         | `kevent()` with a timespec               |
++//! | `event.data` (u64)   | `udata`, carried through unchanged        |
++//!
++//! Two semantic differences are handled explicitly:
++//!
++//! * epoll registers one entry per fd carrying an event mask; kqueue registers
++//!   one entry *per filter*. So a single `ctl(Add, fd, IN|OUT)` becomes up to
++//!   two kevents, and `Delete` removes both (ignoring `ENOENT` for whichever
++//!   was not registered).
++//! * kqueue reports one event per filter, so a fd that is both readable and
++//!   writable yields two entries where epoll yields one with both bits set.
++//!   Callers here treat each returned event independently and re-check state,
++//!   so this is safe; entries are coalesced by `udata` anyway to keep the
++//!   returned count meaningful.
++//!
++//! `EVFILT_READ` also sets `EV_EOF` on peer shutdown, which is mapped to
++//! `HANG_UP` so connection teardown is detected as it is under epoll.
++
++use std::io;
++use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
++
++use bitflags::bitflags;
++
++/// Wrapper over `EPOLL_CTL_*` operations that can be performed on a file descriptor.
++#[derive(Debug)]
++pub enum ControlOperation {
++    /// Add a file descriptor to the interest list.
++    Add,
++    /// Change the settings associated with a file descriptor that is
++    /// already in the interest list.
++    Modify,
++    /// Remove a file descriptor from the interest list.
++    Delete,
++}
++
++bitflags! {
++    /// The type of events we can monitor a file descriptor for.
++    pub struct EventSet: u32 {
++        /// The associated file descriptor is available for read operations.
++        const IN = 0x001;
++        /// The associated file descriptor is available for write operations.
++        const OUT = 0x004;
++        /// Error condition happened on the associated file descriptor.
++        const ERROR = 0x008;
++        /// This can be used to detect peer shutdown when using Edge Triggered monitoring.
++        const READ_HANG_UP = 0x2000;
++        /// Sets the Edge Triggered behavior for the associated file descriptor.
++        const EDGE_TRIGGERED = 1 << 31;
++        /// Hang up happened on the associated file descriptor.
++        const HANG_UP = 0x010;
++    }
++}
++
++/// Stand-in for `libc::epoll_event`, which does not exist on macOS.
++///
++/// The fields are public because `EpollEvent` derefs to this on Linux, and
++/// `vhost-user-backend` reads `event.events` as a field rather than calling
++/// `events()`.
++#[repr(C)]
++#[derive(Clone, Copy, Default, Debug)]
++pub struct epoll_event {
++    /// Event mask.
++    pub events: u32,
++    /// User data, typically the fd.
++    pub u64: u64,
++}
++
++/// Wrapper over `epoll_event`.
++///
++/// `repr(transparent)` over our own `epoll_event` stand-in, mirroring the Linux
++/// version so that callers relying on `Deref` field access keep working.
++#[repr(transparent)]
++#[derive(Clone, Copy, Default)]
++pub struct EpollEvent(epoll_event);
++
++impl std::ops::Deref for EpollEvent {
++    type Target = epoll_event;
++    fn deref(&self) -> &Self::Target {
++        &self.0
++    }
++}
++
++impl std::fmt::Debug for EpollEvent {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(f, "{{ events: {}, data: {} }}", self.events(), self.data())
++    }
++}
++
++impl EpollEvent {
++    /// Create a new epoll_event instance.
++    pub fn new(events: EventSet, data: u64) -> Self {
++        EpollEvent(epoll_event {
++            events: events.bits(),
++            u64: data,
++        })
++    }
++
++    /// Get the underlying event mask.
++    pub fn events(&self) -> u32 {
++        self.0.events
++    }
++
++    /// Get the event set.
++    pub fn event_set(&self) -> EventSet {
++        EventSet::from_bits_truncate(self.events())
++    }
++
++    /// Get the data field.
++    pub fn data(&self) -> u64 {
++        self.0.u64
++    }
++
++    /// Get the fd stored in the data field. Mirrors the Linux version, which
++    /// assumes callers stash the fd in `data`.
++    pub fn fd(&self) -> RawFd {
++        self.0.u64 as RawFd
++    }
++}
++
++/// A safe wrapper over a kqueue, presented as an epoll instance.
++#[derive(Debug)]
++pub struct Epoll {
++    kq: RawFd,
++}
++
++impl Epoll {
++    /// Create a new kqueue.
++    pub fn new() -> io::Result<Self> {
++        let kq = unsafe { libc::kqueue() };
++        if kq < 0 {
++            return Err(io::Error::last_os_error());
++        }
++        // epoll_create1(EPOLL_CLOEXEC) is what the Linux version does; kqueue
++        // fds are not inherited across exec on macOS, but set it explicitly so
++        // behaviour does not depend on that.
++        unsafe { libc::fcntl(kq, libc::F_SETFD, libc::FD_CLOEXEC) };
++        Ok(Epoll { kq })
++    }
++
++    /// Wrap an existing kqueue fd.
++    ///
++    /// # Safety
++    /// `fd` must be a valid kqueue fd, and ownership is transferred.
++    pub unsafe fn from_raw_fd(fd: RawFd) -> Self {
++        Epoll { kq: fd }
++    }
++
++    /// Register, modify or remove interest in a file descriptor.
++    pub fn ctl(
++        &self,
++        operation: ControlOperation,
++        fd: RawFd,
++        event: EpollEvent,
++    ) -> io::Result<()> {
++        let set = event.event_set();
++        let mut changes: Vec<libc::kevent> = Vec::with_capacity(2);
++
++        // EV_ADD is idempotent and updates an existing registration, so Add and
++        // Modify are the same operation. For Modify we must also drop filters
++        // that are no longer requested, which is handled by issuing a delete
++        // for the complement below.
++        let (flags, delete) = match operation {
++            ControlOperation::Add | ControlOperation::Modify => (libc::EV_ADD | libc::EV_ENABLE, false),
++            ControlOperation::Delete => (libc::EV_DELETE, true),
++        };
++
++        let want_read = delete || set.contains(EventSet::IN);
++        let want_write = delete || set.contains(EventSet::OUT);
++
++        // Edge-triggered maps to EV_CLEAR.
++        let extra = if set.contains(EventSet::EDGE_TRIGGERED) {
++            libc::EV_CLEAR
++        } else {
++            0
++        };
++
++        if want_read {
++            changes.push(new_kevent(fd, libc::EVFILT_READ, flags | extra, event.data()));
++        }
++        if want_write {
++            changes.push(new_kevent(fd, libc::EVFILT_WRITE, flags | extra, event.data()));
++        }
++
++        // On Modify, remove whichever filter is no longer wanted. Missing
++        // registrations produce ENOENT, which is not an error here.
++        if matches!(operation, ControlOperation::Modify) {
++            if !set.contains(EventSet::IN) {
++                let _ = self.apply(&[new_kevent(fd, libc::EVFILT_READ, libc::EV_DELETE, 0)], true);
++            }
++            if !set.contains(EventSet::OUT) {
++                let _ = self.apply(&[new_kevent(fd, libc::EVFILT_WRITE, libc::EV_DELETE, 0)], true);
++            }
++        }
++
++        if changes.is_empty() {
++            return Ok(());
++        }
++        self.apply(&changes, delete)
++    }
++
++    /// Submit changes to the kqueue. When `tolerate_enoent`, a missing
++    /// registration is not treated as an error (epoll's DEL on an unregistered
++    /// filter is a no-op in our callers' usage).
++    fn apply(&self, changes: &[libc::kevent], tolerate_enoent: bool) -> io::Result<()> {
++        let ret = unsafe {
++            libc::kevent(
++                self.kq,
++                changes.as_ptr(),
++                changes.len() as libc::c_int,
++                std::ptr::null_mut(),
++                0,
++                std::ptr::null(),
++            )
++        };
++        if ret < 0 {
++            let err = io::Error::last_os_error();
++            if tolerate_enoent && err.raw_os_error() == Some(libc::ENOENT) {
++                return Ok(());
++            }
++            return Err(err);
++        }
++        Ok(())
++    }
++
++    /// Wait for events, up to `events.len()`, for at most `timeout`
++    /// milliseconds (-1 blocks indefinitely, as with epoll_wait).
++    pub fn wait(&self, timeout: i32, events: &mut [EpollEvent]) -> io::Result<usize> {
++        let mut kevents: Vec<libc::kevent> = (0..events.len())
++            .map(|_| new_kevent(0, 0, 0, 0))
++            .collect();
++
++        let ts = libc::timespec {
++            tv_sec: (timeout / 1000) as libc::time_t,
++            tv_nsec: ((timeout % 1000) * 1_000_000) as libc::c_long,
++        };
++        let ts_ptr: *const libc::timespec = if timeout < 0 { std::ptr::null() } else { &ts };
++
++        let ret = unsafe {
++            libc::kevent(
++                self.kq,
++                std::ptr::null(),
++                0,
++                kevents.as_mut_ptr(),
++                kevents.len() as libc::c_int,
++                ts_ptr,
++            )
++        };
++        if ret < 0 {
++            return Err(io::Error::last_os_error());
++        }
++
++        // Translate, coalescing entries that share a udata so the returned
++        // count matches epoll's one-event-per-fd expectation.
++        let mut out = 0usize;
++        for kev in kevents.iter().take(ret as usize) {
++            let mut set = EventSet::empty();
++            match kev.filter {
++                libc::EVFILT_READ => set |= EventSet::IN,
++                libc::EVFILT_WRITE => set |= EventSet::OUT,
++                _ => {}
++            }
++            if kev.flags & libc::EV_EOF != 0 {
++                // Peer shutdown. Report both so callers using either check see it.
++                set |= EventSet::HANG_UP | EventSet::READ_HANG_UP;
++            }
++            if kev.flags & libc::EV_ERROR != 0 {
++                set |= EventSet::ERROR;
++            }
++
++            let data = kev.udata as u64;
++            if let Some(existing) = events[..out].iter_mut().find(|e| e.data() == data) {
++                let merged = existing.event_set() | set;
++                *existing = EpollEvent::new(merged, data);
++            } else {
++                events[out] = EpollEvent::new(set, data);
++                out += 1;
++            }
++        }
++        Ok(out)
++    }
++}
++
++fn new_kevent(fd: RawFd, filter: i16, flags: u16, udata: u64) -> libc::kevent {
++    libc::kevent {
++        ident: fd as libc::uintptr_t,
++        filter,
++        flags,
++        fflags: 0,
++        data: 0,
++        udata: udata as *mut libc::c_void,
++    }
++}
++
++impl AsRawFd for Epoll {
++    fn as_raw_fd(&self) -> RawFd {
++        self.kq
++    }
++}
++
++impl FromRawFd for Epoll {
++    unsafe fn from_raw_fd(fd: RawFd) -> Self {
++        Epoll { kq: fd }
++    }
++}
++
++impl Drop for Epoll {
++    fn drop(&mut self) {
++        unsafe { libc::close(self.kq) };
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use std::os::unix::io::AsRawFd;
++
++    #[test]
++    fn test_epoll_read() {
++        let epoll = Epoll::new().unwrap();
++        let (r, w) = {
++            let mut fds = [0i32; 2];
++            assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
++            (fds[0], fds[1])
++        };
++
++        epoll
++            .ctl(ControlOperation::Add, r, EpollEvent::new(EventSet::IN, r as u64))
++            .unwrap();
++
++        let mut events = vec![EpollEvent::default(); 4];
++        // Nothing written yet.
++        assert_eq!(epoll.wait(0, &mut events).unwrap(), 0);
++
++        assert_eq!(unsafe { libc::write(w, b"x".as_ptr() as *const _, 1) }, 1);
++        let n = epoll.wait(100, &mut events).unwrap();
++        assert_eq!(n, 1);
++        assert!(events[0].event_set().contains(EventSet::IN));
++        assert_eq!(events[0].data(), r as u64);
++
++        epoll
++            .ctl(ControlOperation::Delete, r, EpollEvent::default())
++            .unwrap();
++
++        unsafe {
++            libc::close(r);
++            libc::close(w);
++        }
++    }
++
++    #[test]
++    fn test_epoll_delete_unregistered_is_ok() {
++        let epoll = Epoll::new().unwrap();
++        let fd = unsafe { libc::dup(0) };
++        // Never added; epoll's DEL semantics in our callers tolerate this.
++        assert!(epoll
++            .ctl(ControlOperation::Delete, fd, EpollEvent::default())
++            .is_ok());
++        unsafe { libc::close(fd) };
++    }
++
++    #[test]
++    fn test_epoll_as_raw_fd() {
++        let epoll = Epoll::new().unwrap();
++        assert!(epoll.as_raw_fd() >= 0);
++    }
++}
+diff -ruN a/src/macos/eventfd.rs b/src/macos/eventfd.rs
+--- a/src/macos/eventfd.rs	1969-12-31 19:00:00
++++ b/src/macos/eventfd.rs	2026-08-28 09:56:48
+@@ -0,0 +1,409 @@
++// Copyright 2026 - macOS port of vmm-sys-util's eventfd module.
++// SPDX-License-Identifier: BSD-3-Clause
++
++//! Structs and functions for working with eventfd, implemented over a pipe.
++//!
++//! macOS has no `eventfd(2)`. This reimplements it as a self-pipe holding a
++//! counter, which is what QEMU itself falls back to when `CONFIG_EVENTFD` is
++//! unset (see `util/event_notifier-posix.c`).
++//!
++//! Semantics preserved, because callers depend on them:
++//!
++//! * `write(v)` adds `v` to the counter and makes the read end readable, so a
++//!   kqueue `EVFILT_READ` registration fires exactly as an epoll `EPOLLIN` on a
++//!   real eventfd would.
++//! * `read()` returns the accumulated counter and resets it to zero, rather
++//!   than returning a single byte. This is the eventfd contract that
++//!   `vhost-user-backend` relies on for its kick/call notifications.
++//! * `EFD_NONBLOCK` applies to both ends, and `read()` on an empty counter
++//!   fails with `EAGAIN` as it does on Linux.
++//!
++//! The counter is kept in userspace under a mutex and the pipe carries only a
++//! single wakeup byte. That keeps the pipe from filling under repeated writes
++//! without an intervening read — a real eventfd only blocks at `u64::MAX`, and
++//! a one-byte pipe would otherwise block after 64 KiB of notifications.
++//!
++//! `try_clone()` returns a handle sharing the same pipe *and* the same counter,
++//! since `vhost-user-backend` clones the kick eventfd and expects both handles
++//! to observe one logical object.
++//!
++//! Descriptors obtained via `from_raw_fd` are a **separate mode** (`Kind::Adopted`)
++//! and deliberately bypass the counter — see `Kind` below. Getting this wrong is
++//! not subtle in effect but is silent in the shim: QEMU reports
++//! `vhost_set_vring_kick failed: Bad file descriptor` and the guest's virtio
++//! driver never binds.
++
++use std::fs::File;
++use std::io;
++use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
++use std::result;
++use std::sync::{Arc, Mutex};
++
++/// Nonblocking flag, matching Linux's `EFD_NONBLOCK`.
++pub const EFD_NONBLOCK: i32 = libc::O_NONBLOCK;
++
++#[derive(Debug)]
++struct Inner {
++    /// Read end of the self-pipe. For an *adopted* fd (see `Kind::Adopted`) this
++    /// is the fd itself and `wr` aliases it.
++    rd: File,
++    /// Write end of the self-pipe.
++    wr: File,
++    /// The eventfd counter, and whether a wakeup byte is currently in the pipe.
++    state: Mutex<(u64, bool)>,
++    kind: Kind,
++}
++
++/// How this `EventFd` is backed.
++///
++/// The distinction matters because `vhost-user-backend` adopts descriptors that
++/// QEMU passed over the vhost-user control socket
++/// (`vring.rs`: `EventFd::from_raw_fd(f.into_raw_fd())` for the kick, call and
++/// err notifiers). Those are QEMU's *own* notifier fds — on macOS a pipe end,
++/// since QEMU also has no eventfd — and they are already a working
++/// notify/consume pair. Treating them like one of our self-pipes and layering a
++/// userspace counter on top desynchronises the two sides: the counter starts at
++/// zero, so `read()` reports "nothing pending" for a kick that really did
++/// arrive, and QEMU reports `vhost_set_vring_kick failed: Bad file descriptor`
++/// because the shim tried to `dup` a write end that does not exist.
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++enum Kind {
++    /// Created by us: a self-pipe plus a userspace counter, emulating eventfd's
++    /// add-on-write / drain-on-read semantics.
++    SelfPipe,
++    /// Adopted from someone else's descriptor. Reads and writes go straight to
++    /// the fd with no counter, because the other side owns the protocol.
++    Adopted,
++}
++
++/// A wrapper around an eventfd-equivalent built from a pipe.
++#[derive(Debug, Clone)]
++pub struct EventFd {
++    inner: Arc<Inner>,
++}
++
++impl EventFd {
++    /// Create a new EventFd with an initial value of 0.
++    ///
++    /// # Arguments
++    ///
++    /// * `flag`: `EFD_NONBLOCK` or 0. `EFD_SEMAPHORE` is not supported.
++    pub fn new(flag: i32) -> result::Result<EventFd, io::Error> {
++        let mut fds = [0 as libc::c_int; 2];
++        // SAFETY: pipe() writes exactly two fds into the array and we check the
++        // return value before using them.
++        let ret = unsafe { libc::pipe(fds.as_mut_ptr()) };
++        if ret < 0 {
++            return Err(io::Error::last_os_error());
++        }
++
++        for fd in fds.iter() {
++            // SAFETY: fds are valid and owned by us at this point.
++            unsafe {
++                libc::fcntl(*fd, libc::F_SETFD, libc::FD_CLOEXEC);
++                if flag & EFD_NONBLOCK != 0 {
++                    let cur = libc::fcntl(*fd, libc::F_GETFL);
++                    libc::fcntl(*fd, libc::F_SETFL, cur | libc::O_NONBLOCK);
++                }
++            }
++        }
++
++        Ok(EventFd {
++            inner: Arc::new(Inner {
++                // SAFETY: checked above; we own both fds.
++                rd: unsafe { File::from_raw_fd(fds[0]) },
++                wr: unsafe { File::from_raw_fd(fds[1]) },
++                state: Mutex::new((0, false)),
++                kind: Kind::SelfPipe,
++            }),
++        })
++    }
++
++    /// Add a value to the counter and wake any waiter.
++    pub fn write(&self, v: u64) -> result::Result<(), io::Error> {
++        if v == 0 {
++            // A real eventfd write of 0 is a no-op that does not signal.
++            return Ok(());
++        }
++        if self.inner.kind == Kind::Adopted {
++            // Someone else's notifier: write the value through untouched and let
++            // that side's semantics apply.
++            let buf = v.to_ne_bytes();
++            // SAFETY: writing a valid local buffer to a valid fd we hold.
++            let ret = unsafe {
++                libc::write(
++                    self.inner.wr.as_raw_fd(),
++                    buf.as_ptr() as *const libc::c_void,
++                    buf.len(),
++                )
++            };
++            if ret < 0 {
++                let err = io::Error::last_os_error();
++                // A full pipe still means a notification is pending.
++                if err.kind() != io::ErrorKind::WouldBlock {
++                    return Err(err);
++                }
++            }
++            return Ok(());
++        }
++        let mut state = self
++            .inner
++            .state
++            .lock()
++            .map_err(|_| io::Error::other("eventfd state poisoned"))?;
++
++        state.0 = state.0.saturating_add(v);
++
++        // Only put a byte in the pipe if one is not already pending, so the
++        // pipe cannot fill up under repeated writes.
++        if !state.1 {
++            let buf = [1u8; 1];
++            // SAFETY: writing one byte from a valid local buffer to our own fd.
++            let ret = unsafe {
++                libc::write(
++                    self.inner.wr.as_raw_fd(),
++                    buf.as_ptr() as *const libc::c_void,
++                    1,
++                )
++            };
++            if ret < 0 {
++                let err = io::Error::last_os_error();
++                // A full pipe still means a wakeup is pending; not an error.
++                if err.kind() != io::ErrorKind::WouldBlock {
++                    return Err(err);
++                }
++            }
++            state.1 = true;
++        }
++        Ok(())
++    }
++
++    /// Read and reset the counter.
++    ///
++    /// Returns `EAGAIN` when the counter is zero and the fd is nonblocking,
++    /// matching Linux.
++    pub fn read(&self) -> result::Result<u64, io::Error> {
++        if self.inner.kind == Kind::Adopted {
++            // Consume one notification from the underlying fd. QEMU's notifier is
++            // a pipe on macOS, so a short read is normal; report it as a count of
++            // 1 rather than synthesising a counter we do not own.
++            let mut buf = [0u8; 8];
++            // SAFETY: reading into a valid local buffer from a valid fd we hold.
++            let ret = unsafe {
++                libc::read(
++                    self.inner.rd.as_raw_fd(),
++                    buf.as_mut_ptr() as *mut libc::c_void,
++                    buf.len(),
++                )
++            };
++            if ret < 0 {
++                return Err(io::Error::last_os_error());
++            }
++            if ret == 0 {
++                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
++            }
++            if ret as usize == buf.len() {
++                return Ok(u64::from_ne_bytes(buf));
++            }
++            return Ok(1);
++        }
++        loop {
++            {
++                let mut state = self
++                    .inner
++                    .state
++                    .lock()
++                    .map_err(|_| io::Error::other("eventfd state poisoned"))?;
++
++                if state.0 > 0 {
++                    // Drain the wakeup byte, then hand back the counter.
++                    if state.1 {
++                        let mut buf = [0u8; 1];
++                        // SAFETY: reading into a valid local buffer from our own fd.
++                        unsafe {
++                            libc::read(
++                                self.inner.rd.as_raw_fd(),
++                                buf.as_mut_ptr() as *mut libc::c_void,
++                                1,
++                            )
++                        };
++                        state.1 = false;
++                    }
++                    let v = state.0;
++                    state.0 = 0;
++                    return Ok(v);
++                }
++            }
++
++            // Counter empty. Block on the pipe if we are allowed to, otherwise
++            // report EAGAIN as a nonblocking eventfd does.
++            let mut buf = [0u8; 1];
++            // SAFETY: reading into a valid local buffer from our own fd.
++            let ret = unsafe {
++                libc::read(
++                    self.inner.rd.as_raw_fd(),
++                    buf.as_mut_ptr() as *mut libc::c_void,
++                    1,
++                )
++            };
++            if ret < 0 {
++                return Err(io::Error::last_os_error());
++            }
++            if ret == 0 {
++                return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
++            }
++            // Woken; mark the byte consumed and re-check the counter.
++            if let Ok(mut state) = self.inner.state.lock() {
++                state.1 = false;
++            }
++        }
++    }
++
++    /// Clone this EventFd. Both handles share one counter and one pipe, so a
++    /// write through either is observed by the other.
++    pub fn try_clone(&self) -> result::Result<EventFd, io::Error> {
++        Ok(EventFd {
++            inner: Arc::clone(&self.inner),
++        })
++    }
++}
++
++impl AsRawFd for EventFd {
++    /// The readable end, so this can be registered with kqueue/`Epoll`.
++    fn as_raw_fd(&self) -> RawFd {
++        self.inner.rd.as_raw_fd()
++    }
++}
++
++impl FromRawFd for EventFd {
++    /// Adopt `fd` as both ends.
++    ///
++    /// # Safety
++    /// `fd` must be a valid, owned fd. Provided for API compatibility with the
++    /// Linux version; a pipe cannot be reconstructed from one fd, so the same
++    /// fd is used for reading and writing and `write()` will fail on a
++    /// read-only fd.
++    unsafe fn from_raw_fd(fd: RawFd) -> Self {
++        // Adopt the descriptor as-is. Both ends alias it: a notifier fd passed to
++        // us is already readable and writable by whoever created it, and dup'ing
++        // a second "write end" would be wrong -- that is what produced
++        // `vhost_set_vring_kick failed: Bad file descriptor`.
++        let dup = libc::dup(fd);
++        EventFd {
++            inner: Arc::new(Inner {
++                rd: File::from_raw_fd(fd),
++                wr: if dup >= 0 {
++                    File::from_raw_fd(dup)
++                } else {
++                    File::from_raw_fd(fd)
++                },
++                state: Mutex::new((0, false)),
++                kind: Kind::Adopted,
++            }),
++        }
++    }
++}
++
++impl IntoRawFd for EventFd {
++    /// Surrender the readable end. The write end is closed when the last
++    /// handle drops.
++    fn into_raw_fd(self) -> RawFd {
++        self.inner.rd.as_raw_fd()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn test_new() {
++        EventFd::new(0).unwrap();
++        EventFd::new(EFD_NONBLOCK).unwrap();
++    }
++
++    #[test]
++    fn test_write_then_read() {
++        let evt = EventFd::new(EFD_NONBLOCK).unwrap();
++        evt.write(55).unwrap();
++        assert_eq!(evt.read().unwrap(), 55);
++    }
++
++    #[test]
++    fn test_writes_accumulate() {
++        let evt = EventFd::new(EFD_NONBLOCK).unwrap();
++        evt.write(1).unwrap();
++        evt.write(2).unwrap();
++        evt.write(3).unwrap();
++        // eventfd semantics: one read drains the total.
++        assert_eq!(evt.read().unwrap(), 6);
++    }
++
++    #[test]
++    fn test_read_empty_is_eagain() {
++        let evt = EventFd::new(EFD_NONBLOCK).unwrap();
++        let err = evt.read().unwrap_err();
++        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
++    }
++
++    #[test]
++    fn test_write_zero_does_not_signal() {
++        let evt = EventFd::new(EFD_NONBLOCK).unwrap();
++        evt.write(0).unwrap();
++        assert_eq!(evt.read().unwrap_err().kind(), io::ErrorKind::WouldBlock);
++    }
++
++    #[test]
++    fn test_clone_shares_counter() {
++        let evt = EventFd::new(EFD_NONBLOCK).unwrap();
++        let clone = evt.try_clone().unwrap();
++        evt.write(7).unwrap();
++        // Either handle can drain it.
++        assert_eq!(clone.read().unwrap(), 7);
++        assert_eq!(evt.read().unwrap_err().kind(), io::ErrorKind::WouldBlock);
++    }
++
++    #[test]
++    fn test_adopted_fd_roundtrip() {
++        // Emulate what vhost-user-backend does with QEMU's notifier: hand us a
++        // pipe end and expect notify/consume to work without our counter.
++        let mut fds = [0i32; 2];
++        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
++        let evt = unsafe { EventFd::from_raw_fd(fds[0]) };
++        // Write through the real write end, as QEMU would.
++        let v: u64 = 1;
++        assert_eq!(
++            unsafe {
++                libc::write(fds[1], v.to_ne_bytes().as_ptr() as *const libc::c_void, 8)
++            },
++            8
++        );
++        assert_eq!(evt.read().unwrap(), 1);
++        unsafe { libc::close(fds[1]) };
++    }
++
++    #[test]
++    fn test_adopted_fd_does_not_use_counter() {
++        // An adopted fd must not report a synthetic counter: reading before any
++        // write must not claim data is pending.
++        let mut fds = [0i32; 2];
++        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
++        unsafe {
++            let cur = libc::fcntl(fds[0], libc::F_GETFL);
++            libc::fcntl(fds[0], libc::F_SETFL, cur | libc::O_NONBLOCK);
++        }
++        let evt = unsafe { EventFd::from_raw_fd(fds[0]) };
++        assert_eq!(evt.read().unwrap_err().kind(), io::ErrorKind::WouldBlock);
++        unsafe { libc::close(fds[1]) };
++    }
++
++    #[test]
++    fn test_many_writes_do_not_fill_pipe() {
++        let evt = EventFd::new(EFD_NONBLOCK).unwrap();
++        // A naive one-byte-per-write pipe would block after ~64 KiB.
++        for _ in 0..200_000 {
++            evt.write(1).unwrap();
++        }
++        assert_eq!(evt.read().unwrap(), 200_000);
++    }
++}
+diff -ruN a/src/macos/mod.rs b/src/macos/mod.rs
+--- a/src/macos/mod.rs	1969-12-31 19:00:00
++++ b/src/macos/mod.rs	2026-08-28 09:56:48
+@@ -0,0 +1,17 @@
++// Copyright 2026 - macOS port of vmm-sys-util.
++// SPDX-License-Identifier: BSD-3-Clause
++
++//! macOS replacements for the Linux-only modules this crate exposes.
++//!
++//! Only the two facilities used by `vhost-user-backend` and
++//! `vhost-device-vsock` are provided: `epoll` (over kqueue) and `eventfd`
++//! (over a self-pipe). The remaining Linux modules — `aio`, `fallocate`,
++//! `timerfd`, `seek_hole`, `write_zeroes`, `signal`, `poll`, `ioctl` — have no
++//! callers on this path and are deliberately absent rather than stubbed, so a
++//! future dependency on one fails to compile instead of misbehaving.
++
++pub mod epoll;
++pub mod eventfd;
++/// Backported from vmm-sys-util 0.15's portable `unix` module: 0.14 keeps
++/// `sock_ctrl_msg` under `linux/` even though the code is portable.
++pub mod sock_ctrl_msg;
+diff -ruN a/src/macos/sock_ctrl_msg.rs b/src/macos/sock_ctrl_msg.rs
+--- a/src/macos/sock_ctrl_msg.rs	1969-12-31 19:00:00
++++ b/src/macos/sock_ctrl_msg.rs	2026-08-28 09:56:48
+@@ -0,0 +1,540 @@
++// Copyright 2017 The Chromium OS Authors. All rights reserved.
++// Use of this source code is governed by a BSD-style license that can be
++// found in the LICENSE-BSD-3-Clause file.
++// SPDX-License-Identifier: BSD-3-Clause
++
++/* Copied from the crosvm Project, commit 186eb8b */
++
++//! Wrapper for sending and receiving messages with file descriptors on sockets that accept
++//! control messages (e.g. Unix domain sockets).
++
++use std::fs::File;
++use std::mem;
++use std::mem::size_of;
++use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
++use std::os::unix::net::{UnixDatagram, UnixStream};
++use std::ptr::null_mut;
++
++use crate::errno::{Error, Result};
++use crate::fam::{FamStruct, FamStructWrapper};
++use libc::{
++    c_uint, c_void, cmsghdr, iovec, msghdr, recvmsg, sendmsg, CMSG_LEN, CMSG_SPACE, MSG_NOSIGNAL,
++    SCM_RIGHTS, SOL_SOCKET,
++};
++
++#[cfg(not(target_env = "musl"))]
++fn new_msghdr(iovecs: &mut [iovec]) -> msghdr {
++    msghdr {
++        msg_name: null_mut(),
++        msg_namelen: 0,
++        msg_iov: iovecs.as_mut_ptr(),
++        #[cfg(any(target_os = "linux", target_os = "android"))]
++        msg_iovlen: iovecs.len(),
++        #[cfg(not(any(target_os = "linux", target_os = "android")))]
++        msg_iovlen: iovecs
++            .len()
++            .try_into()
++            .expect("iovecs.len() exceeds i32 range"),
++        msg_control: null_mut(),
++        msg_controllen: 0,
++        msg_flags: 0,
++    }
++}
++
++#[cfg(target_env = "musl")]
++fn new_msghdr(iovecs: &mut [iovec]) -> msghdr {
++    assert!(iovecs.len() <= (std::i32::MAX as usize));
++    let mut msg: msghdr = unsafe { std::mem::zeroed() };
++    msg.msg_name = null_mut();
++    msg.msg_iov = iovecs.as_mut_ptr();
++    msg.msg_iovlen = iovecs.len() as i32;
++    msg.msg_control = null_mut();
++    msg
++}
++
++#[cfg(all(
++    not(target_env = "musl"),
++    any(target_os = "linux", target_os = "android")
++))]
++fn set_msg_controllen(msg: &mut msghdr, cmsg_capacity: c_uint) {
++    msg.msg_controllen = cmsg_capacity as libc::size_t;
++}
++
++#[cfg(any(
++    target_env = "musl",
++    not(any(target_os = "linux", target_os = "android"))
++))]
++fn set_msg_controllen(msg: &mut msghdr, cmsg_capacity: c_uint) {
++    msg.msg_controllen = cmsg_capacity;
++}
++
++#[repr(transparent)]
++struct CmsgHdr(cmsghdr);
++
++impl Default for CmsgHdr {
++    fn default() -> Self {
++        // SAFETY: all-zero is valid for cmsghdr on all architectures/targets.
++        Self(unsafe { mem::zeroed() })
++    }
++}
++
++// SAFETY: `CmsgHdr` is a POD with a FAM struct at the end that is also a POD.
++// We do not have the FAM represented by a zero-width field as would be customary if
++// generated by bindgen, but this makes no difference. The length implementation correctly
++// converts between the size in bytes of the cmsghdr structure + the payload, to the number
++// of fds in the payload.
++unsafe impl FamStruct for CmsgHdr {
++    type Entry = RawFd;
++
++    // on gnu, size_t is usize, while on musl it is u32
++    #[allow(clippy::unnecessary_cast)]
++    fn len(&self) -> usize {
++        (self.0.cmsg_len as usize - size_of::<cmsghdr>()) / size_of::<RawFd>()
++    }
++
++    unsafe fn set_len(&mut self, len: usize) {
++        // Different targets define cmsg_len of different types, but its always
++        // at least 32 bit wide. The safety invariant on this function ensures us
++        // that we're not being fed a value that exceeds Self::max_len(), so we
++        // are good to cast indiscriminately.
++        self.0.cmsg_len = CMSG_LEN((len * size_of::<RawFd>()) as _) as _;
++    }
++
++    fn max_len() -> usize {
++        (u32::MAX as usize - size_of::<cmsghdr>()) / size_of::<RawFd>()
++    }
++
++    fn as_slice(&self) -> &[RawFd] {
++        // SAFETY: By the invariants of the trait impl and set_len, we have a payload of self.len()
++        // fds after the header itself
++        unsafe { std::slice::from_raw_parts((&self.0 as *const cmsghdr).add(1).cast(), self.len()) }
++    }
++
++    fn as_mut_slice(&mut self) -> &mut [RawFd] {
++        // SAFETY: By the invariants of the trait impl and set_len, we have a payload of self.len()
++        // fds after the header itself
++        unsafe {
++            std::slice::from_raw_parts_mut((&mut self.0 as *mut cmsghdr).add(1).cast(), self.len())
++        }
++    }
++}
++
++type CmsgBuffer = FamStructWrapper<CmsgHdr>;
++
++fn raw_sendmsg<D: IntoIovec>(fd: RawFd, out_data: &[D], out_fds: &[RawFd]) -> Result<usize> {
++    let mut cmsg_buffer =
++        CmsgBuffer::from_entries(out_fds).map_err(|_| Error::new(libc::ENOMEM))?;
++
++    let mut iovecs = Vec::with_capacity(out_data.len());
++    for data in out_data {
++        iovecs.push(iovec {
++            iov_base: data.as_ptr() as *mut c_void,
++            iov_len: data.size(),
++        });
++    }
++
++    let mut msg = new_msghdr(&mut iovecs);
++
++    if !out_fds.is_empty() {
++        // SAFETY: We do not touch the cmsg_len field.
++        unsafe {
++            let hdr = cmsg_buffer.as_mut_fam_struct();
++            hdr.0.cmsg_level = SOL_SOCKET;
++            hdr.0.cmsg_type = SCM_RIGHTS;
++        }
++
++        msg.msg_control = cmsg_buffer.as_mut_fam_struct_ptr() as *mut c_void;
++        // SAFETY: CMSG_SPACE has no invariants to uphold
++        unsafe {
++            set_msg_controllen(&mut msg, CMSG_SPACE(size_of_val(out_fds) as _));
++        }
++    }
++
++    // SAFETY: Safe because the msghdr was properly constructed from valid (or null) pointers of
++    // the indicated length and we check the return value.
++    let write_count = unsafe { sendmsg(fd, &msg, MSG_NOSIGNAL) };
++
++    if write_count == -1 {
++        Err(Error::last())
++    } else {
++        Ok(write_count as usize)
++    }
++}
++
++#[allow(clippy::unnecessary_cast)]
++unsafe fn raw_recvmsg(
++    fd: RawFd,
++    iovecs: &mut [iovec],
++    in_fds: &mut [RawFd],
++) -> Result<(usize, usize)> {
++    let mut cmsg_buffer = CmsgBuffer::new(in_fds.len()).map_err(|_| Error::new(libc::ENOMEM))?;
++    let mut msg = new_msghdr(iovecs);
++    // Due to alignment constraints, this might be > in_fds.len()!
++    let cmsg_capacity = cmsg_buffer.as_fam_struct_ref().len();
++
++    if !in_fds.is_empty() {
++        // MSG control len is size_of(cmsghdr) + size_of(RawFd) * in_fds.len().
++        msg.msg_control = cmsg_buffer.as_mut_fam_struct_ptr() as *mut c_void;
++        // SAFETY: CMSG_SPACE has no invariants to uphold
++        unsafe {
++            set_msg_controllen(&mut msg, CMSG_SPACE(size_of_val(in_fds) as _));
++        }
++    }
++
++    // Safe because the msghdr was properly constructed from valid (or null) pointers of the
++    // indicated length and we check the return value.
++    // TODO: Should we handle MSG_TRUNC in a specific way?
++    let total_read = recvmsg(fd, &mut msg, 0);
++    if total_read == -1 {
++        return Err(Error::last());
++    }
++
++    let mut copied_fds_count = 0;
++    // If the control data was truncated, then this might be a sign of incorrect communication
++    // protocol. If MSG_CTRUNC was set we must close the fds from the control data.
++    let mut teardown_control_data = msg.msg_flags & libc::MSG_CTRUNC != 0;
++
++    if !msg.msg_control.is_null() {
++        let cmsg = cmsg_buffer.as_mut_fam_struct();
++
++        if cmsg.0.cmsg_level == SOL_SOCKET && cmsg.0.cmsg_type == SCM_RIGHTS {
++            // SAFETY: On some OSes (MacOS), when CMSG_TRUNC is set, the kernel sets
++            // the cmsg->len field to the untruncated length of the message sent,
++            // even if the buffer is actually smaller. Compensate for this by reducing
++            // the length to be at most the size of the memory we have allocated.
++            unsafe { cmsg.set_len(cmsg.len().min(cmsg_capacity)) }
++            let fds = cmsg.as_slice();
++            // It could be that while constructing the cmsg structures, alignment constraints made
++            // our allocation big enough that it fits more than the in_fds.len() file descriptors
++            // we intended to receive. Treat this the same way we would treat a truncated message,
++            // because there is no way for us to communicate these extra FDs back to the caller.
++            teardown_control_data |= fds.len() > in_fds.len();
++            if teardown_control_data {
++                for fd in fds {
++                    libc::close(*fd);
++                }
++            } else {
++                in_fds[..fds.len()].copy_from_slice(fds);
++
++                copied_fds_count = fds.len();
++            }
++        }
++    }
++
++    if teardown_control_data {
++        return Err(Error::new(libc::ENOBUFS));
++    }
++
++    Ok((total_read as usize, copied_fds_count))
++}
++
++/// Trait for file descriptors can send and receive socket control messages via `sendmsg` and
++/// `recvmsg`.
++///
++/// # Examples
++///
++/// ```
++/// use std::os::fd::{AsRawFd, FromRawFd};
++/// use std::os::unix::net::UnixDatagram;
++///
++/// use libc::{c_void, iovec};
++/// use vmm_sys_util::event::{new_event_consumer_and_notifier, EventFlag, EventNotifier};
++/// use vmm_sys_util::sock_ctrl_msg::ScmSocket;
++///
++/// let (s1, s2) = UnixDatagram::pair().expect("failed to create socket pair");
++/// let (consumer, fd_to_send) = new_event_consumer_and_notifier(EventFlag::empty())
++///     .expect("Failed to create notifier and consumer");
++///
++/// let write_count = s1
++///     .send_with_fds(&[[237].as_ref()], &[fd_to_send.as_raw_fd()])
++///     .expect("failed to send fd");
++///
++/// let mut files = [0; 2];
++/// let mut buf = [0u8];
++/// let mut iovecs = [iovec {
++///     iov_base: buf.as_mut_ptr() as *mut c_void,
++///     iov_len: buf.len(),
++/// }];
++/// let (read_count, file_count) = unsafe {
++///     s2.recv_with_fds(&mut iovecs[..], &mut files)
++///         .expect("failed to recv fd")
++/// };
++///
++/// let mut notifier = unsafe { EventNotifier::from_raw_fd(files[0]) };
++/// notifier.notify().unwrap();
++/// assert!(consumer.consume().is_ok());
++/// ```
++pub trait ScmSocket {
++    /// Gets the file descriptor of this socket.
++    fn socket_fd(&self) -> RawFd;
++
++    /// Sends the given data and file descriptor over the socket.
++    ///
++    /// On success, returns the number of bytes sent.
++    ///
++    /// # Arguments
++    ///
++    /// * `buf` - A buffer of data to send on the `socket`.
++    /// * `fd` - A file descriptors to be sent.
++    fn send_with_fd<D: IntoIovec>(&self, buf: D, fd: RawFd) -> Result<usize> {
++        self.send_with_fds(&[buf], &[fd])
++    }
++
++    /// Sends the given data and file descriptors over the socket.
++    ///
++    /// On success, returns the number of bytes sent.
++    ///
++    /// # Arguments
++    ///
++    /// * `bufs` - A list of data buffer to send on the `socket`.
++    /// * `fds` - A list of file descriptors to be sent.
++    fn send_with_fds<D: IntoIovec>(&self, bufs: &[D], fds: &[RawFd]) -> Result<usize> {
++        raw_sendmsg(self.socket_fd(), bufs, fds)
++    }
++
++    /// Receives data and potentially a file descriptor from the socket.
++    ///
++    /// On success, returns the number of bytes and an optional file descriptor.
++    ///
++    /// # Arguments
++    ///
++    /// * `buf` - A buffer to receive data from the socket.
++    fn recv_with_fd(&self, buf: &mut [u8]) -> Result<(usize, Option<File>)> {
++        let mut fd = [0];
++        let mut iovecs = [iovec {
++            iov_base: buf.as_mut_ptr() as *mut c_void,
++            iov_len: buf.len(),
++        }];
++
++        // SAFETY: Safe because we have mutably borrowed buf and it's safe to write arbitrary data
++        // to a slice.
++        let (read_count, fd_count) = unsafe { self.recv_with_fds(&mut iovecs[..], &mut fd)? };
++        let file = if fd_count == 0 {
++            None
++        } else {
++            // SAFETY: Safe because the first fd from recv_with_fds is owned by us and valid
++            // because this branch was taken.
++            Some(unsafe { File::from_raw_fd(fd[0]) })
++        };
++        Ok((read_count, file))
++    }
++
++    /// Receives data and file descriptors from the socket.
++    ///
++    /// On success, returns the number of bytes and file descriptors received as a tuple
++    /// `(bytes count, files count)`.
++    ///
++    /// # Arguments
++    ///
++    /// * `iovecs` - A list of iovec to receive data from the socket.
++    /// * `fds` - A slice of `RawFd`s to put the received file descriptors into. On success, the
++    ///   number of valid file descriptors is indicated by the second element of the
++    ///   returned tuple. The caller owns these file descriptors, but they will not be
++    ///   closed on drop like a `File`-like type would be. It is recommended that each valid
++    ///   file descriptor gets wrapped in a drop type that closes it after this returns.
++    ///
++    /// # Safety
++    ///
++    /// It is the callers responsibility to ensure it is safe for arbitrary data to be
++    /// written to the iovec pointers.
++    unsafe fn recv_with_fds(
++        &self,
++        iovecs: &mut [iovec],
++        fds: &mut [RawFd],
++    ) -> Result<(usize, usize)> {
++        raw_recvmsg(self.socket_fd(), iovecs, fds)
++    }
++}
++
++impl ScmSocket for UnixDatagram {
++    fn socket_fd(&self) -> RawFd {
++        self.as_raw_fd()
++    }
++}
++
++impl ScmSocket for UnixStream {
++    fn socket_fd(&self) -> RawFd {
++        self.as_raw_fd()
++    }
++}
++
++/// Trait for types that can be converted into an `iovec` that can be referenced by a syscall for
++/// the lifetime of this object.
++///
++/// # Safety
++///
++/// This is marked unsafe because the implementation must ensure that the returned pointer and size
++/// is valid and that the lifetime of the returned pointer is at least that of the trait object.
++pub unsafe trait IntoIovec {
++    /// Gets the base pointer of this `iovec`.
++    fn as_ptr(&self) -> *const c_void;
++
++    /// Gets the size in bytes of this `iovec`.
++    fn size(&self) -> usize;
++}
++
++// SAFETY: Safe because this slice can not have another mutable reference and it's pointer and
++// size are guaranteed to be valid.
++unsafe impl IntoIovec for &[u8] {
++    // Clippy false positive: https://github.com/rust-lang/rust-clippy/issues/3480
++    #[allow(clippy::useless_asref)]
++    fn as_ptr(&self) -> *const c_void {
++        self.as_ref().as_ptr() as *const c_void
++    }
++
++    fn size(&self) -> usize {
++        self.len()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    #![allow(clippy::undocumented_unsafe_blocks)]
++    use super::*;
++    use std::io::{pipe, Read};
++
++    use std::io::Write;
++    use std::os::unix::net::UnixDatagram;
++    use std::slice::from_raw_parts;
++
++    #[test]
++    fn send_recv_no_fd() {
++        let (s1, s2) = UnixDatagram::pair().expect("failed to create socket pair");
++
++        let write_count = s1
++            .send_with_fds(&[[1u8, 1, 2].as_ref(), [21u8, 34, 55].as_ref()], &[])
++            .expect("failed to send data");
++
++        assert_eq!(write_count, 6);
++
++        let mut buf = [0u8; 6];
++        let mut files = [0; 1];
++        let mut iovecs = [iovec {
++            iov_base: buf.as_mut_ptr() as *mut c_void,
++            iov_len: buf.len(),
++        }];
++        let (read_count, file_count) = unsafe {
++            s2.recv_with_fds(&mut iovecs[..], &mut files)
++                .expect("failed to recv data")
++        };
++
++        assert_eq!(read_count, 6);
++        assert_eq!(file_count, 0);
++        assert_eq!(buf, [1, 1, 2, 21, 34, 55]);
++    }
++
++    #[test]
++    fn send_recv_only_fd() {
++        let (s1, s2) = UnixDatagram::pair().expect("failed to create socket pair");
++
++        let (mut evt_consumer, evt_notifier) = pipe().expect("failed to create pipe");
++        let write_count = s1
++            .send_with_fd([].as_ref(), evt_notifier.as_raw_fd())
++            .expect("failed to send fd");
++
++        assert_eq!(write_count, 0);
++
++        let (read_count, file_opt) = s2.recv_with_fd(&mut []).expect("failed to recv fd");
++
++        let mut file = file_opt.unwrap();
++
++        assert_eq!(read_count, 0);
++        assert!(file.as_raw_fd() >= 0);
++        assert_ne!(file.as_raw_fd(), s1.as_raw_fd());
++        assert_ne!(file.as_raw_fd(), s2.as_raw_fd());
++        assert_ne!(file.as_raw_fd(), evt_notifier.as_raw_fd());
++
++        file.write_all(unsafe { from_raw_parts(&1203u64 as *const u64 as *const u8, 8) })
++            .expect("failed to write to sent fd");
++
++        let mut buf = [0u8; std::mem::size_of::<u64>()];
++        evt_consumer
++            .read_exact(buf.as_mut_slice())
++            .expect("Failed to read from PipeReader");
++        assert_eq!(u64::from_ne_bytes(buf), 1203);
++    }
++
++    #[test]
++    fn send_recv_with_fd() {
++        let (s1, s2) = UnixDatagram::pair().expect("failed to create socket pair");
++
++        let (mut evt_consumer, evt_notifier) = pipe().expect("failed to create pipe");
++        let write_count = s1
++            .send_with_fds(&[[237].as_ref()], &[evt_notifier.as_raw_fd()])
++            .expect("failed to send fd");
++
++        assert_eq!(write_count, 1);
++
++        let mut files = [0; 2];
++        let mut buf = [0u8];
++        let mut iovecs = [iovec {
++            iov_base: buf.as_mut_ptr() as *mut c_void,
++            iov_len: buf.len(),
++        }];
++        let (read_count, file_count) = unsafe {
++            s2.recv_with_fds(&mut iovecs[..], &mut files)
++                .expect("failed to recv fd")
++        };
++
++        assert_eq!(read_count, 1);
++        assert_eq!(buf[0], 237);
++        assert_eq!(file_count, 1);
++        assert!(files[0] >= 0);
++        assert_ne!(files[0], s1.as_raw_fd());
++        assert_ne!(files[0], s2.as_raw_fd());
++        assert_ne!(files[0], evt_notifier.as_raw_fd());
++
++        let mut file = unsafe { File::from_raw_fd(files[0]) };
++
++        file.write_all(unsafe { from_raw_parts(&1203u64 as *const u64 as *const u8, 8) })
++            .expect("failed to write to sent fd");
++
++        let mut buf = [0u8; std::mem::size_of::<u64>()];
++        evt_consumer
++            .read_exact(buf.as_mut_slice())
++            .expect("Failed to read from PipeReader");
++        assert_eq!(u64::from_ne_bytes(buf), 1203);
++    }
++
++    #[test]
++    // Exercise the code paths that activate the issue of receiving the all the ancillary data,
++    // but missing to provide enough buffer space to store it.
++    fn send_more_recv_less() {
++        // macos does not set MSG_CTRUNC if we pass a zero-size buffer for control data, even
++        // if the sender does provide control data, while linux does
++        #[cfg(any(target_os = "linux", target_os = "android"))]
++        let start = 0;
++        #[cfg(not(any(target_os = "linux", target_os = "android")))]
++        let start = 1;
++
++        for too_small in start..3 {
++            let (s1, s2) = UnixDatagram::pair().expect("failed to create socket pair");
++
++            let (_, evt_notifier1) = pipe().expect("failed to create pipe");
++            let (_, evt_notifier2) = pipe().expect("failed to create pipe");
++            let (_, evt_notifier3) = pipe().expect("failed to create pipe");
++            let (_, evt_notifier4) = pipe().expect("failed to create pipe");
++            let write_count = s1
++                .send_with_fds(
++                    &[[237].as_ref()],
++                    &[
++                        evt_notifier1.as_raw_fd(),
++                        evt_notifier2.as_raw_fd(),
++                        evt_notifier3.as_raw_fd(),
++                        evt_notifier4.as_raw_fd(),
++                    ],
++                )
++                .expect("failed to send fd");
++
++            assert_eq!(write_count, 1);
++
++            let mut files = vec![0; too_small];
++            let mut buf = [0u8];
++            let mut iovecs = [iovec {
++                iov_base: buf.as_mut_ptr() as *mut c_void,
++                iov_len: buf.len(),
++            }];
++            unsafe { s2.recv_with_fds(&mut iovecs[..], &mut files).unwrap_err() };
++        }
++    }
++}

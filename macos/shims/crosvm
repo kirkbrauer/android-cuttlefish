@@ -1,0 +1,56 @@
+#!/bin/sh
+# Minimal `crosvm` shim for macOS.
+#
+# crosvm has no macOS hypervisor backend (hypervisor/src/ has kvm, whpx, haxm,
+# gunyah, geniezone, halla -- no HVF), so it cannot be built or run here. But
+# assemble_cvd shells out to it for one purely-file-format job:
+#
+#     crosvm create_qcow2 --backing-file <backing> <overlay>
+#
+# which qemu-img does natively. Map that subcommand and reject the rest loudly,
+# so any other use shows up as an explicit error rather than a silent no-op.
+#
+# The VMM itself is QEMU with -accel hvf (--vm_manager=qemu_cli); this shim is
+# only for disk-image plumbing.
+set -eu
+
+QEMU_IMG="${QEMU_IMG:-qemu-img}"
+
+case "${1:-}" in
+    create_qcow2)
+        shift
+        backing=""
+        overlay=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
+                --backing-file)  backing="$2"; shift 2 ;;
+                --backing-file=*) backing="${1#*=}"; shift ;;
+                --size)          size="$2"; shift 2 ;;
+                --size=*)        size="${1#*=}"; shift ;;
+                -*)              echo "crosvm shim: unsupported create_qcow2 option '$1'" >&2; exit 1 ;;
+                *)               overlay="$1"; shift ;;
+            esac
+        done
+
+        if [ -z "$overlay" ]; then
+            echo "crosvm shim: create_qcow2 needs an output path" >&2
+            exit 1
+        fi
+
+        if [ -n "$backing" ]; then
+            # Cuttlefish always backs its overlays with raw images.
+            exec "$QEMU_IMG" create -q -f qcow2 -F raw -b "$backing" "$overlay"
+        fi
+
+        if [ -z "${size:-}" ]; then
+            echo "crosvm shim: create_qcow2 needs --backing-file or --size" >&2
+            exit 1
+        fi
+        exec "$QEMU_IMG" create -q -f qcow2 "$overlay" "$size"
+        ;;
+    *)
+        echo "crosvm shim: '${1:-}' is not supported on macOS." >&2
+        echo "crosvm has no HVF backend; use --vm_manager=qemu_cli." >&2
+        exit 1
+        ;;
+esac
