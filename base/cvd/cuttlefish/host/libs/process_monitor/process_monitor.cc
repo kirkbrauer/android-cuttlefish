@@ -44,6 +44,7 @@
 #include "cuttlefish/posix/strerror.h"
 #include "cuttlefish/posix/temp_failure_retry.h"  // IWYU pragma: keep
 #include "cuttlefish/process/command.h"
+#include "cuttlefish/process/parent_death.h"
 #include "cuttlefish/process/subprocess.h"
 #include "cuttlefish/result/result.h"
 
@@ -471,8 +472,8 @@ Result<void> ProcessMonitor::MonitorRoutine() {
   // Make this process a subreaper to reliably catch subprocess exits.
   // See https://man7.org/linux/man-pages/man2/prctl.2.html
   prctl(PR_SET_CHILD_SUBREAPER, 1);
-  prctl(PR_SET_PDEATHSIG, SIGHUP);  // Die when parent dies
 #endif
+  SignalOnParentDeath(SIGHUP);  // Die when parent dies
 
   VLOG(0) << "Monitoring subprocesses";
   CF_EXPECT(StartSubprocesses(properties_));

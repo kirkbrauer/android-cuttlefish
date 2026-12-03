@@ -50,6 +50,7 @@
 #include "cuttlefish/common/libs/utils/contains.h"
 #include "cuttlefish/common/libs/utils/files.h"
 #include "cuttlefish/posix/temp_failure_retry.h"  // IWYU pragma: keep
+#include "cuttlefish/process/parent_death.h"
 #include "cuttlefish/process/subprocess.h"
 #include "cuttlefish/process/subprocess_options.h"
 #include "cuttlefish/result/result.h"
@@ -273,11 +274,9 @@ Subprocess Command::Start(SubprocessOptions options) const {
   if (!pid) {
     // LOG(...) can't be used in the child process because it may block waiting
     // for other threads which don't exist in the child process.
-#ifdef __linux__
     if (options.ExitWithParent()) {
-      prctl(PR_SET_PDEATHSIG, SIGHUP);  // Die when parent dies
+      SignalOnParentDeath(SIGHUP);  // Die when parent dies
     }
-#endif
 
     do_redirects(redirects_);
 

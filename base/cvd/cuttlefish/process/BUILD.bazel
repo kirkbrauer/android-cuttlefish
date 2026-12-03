@@ -16,6 +16,7 @@ cf_cc_library(
         "//cuttlefish/common/libs/utils:contains",
         "//cuttlefish/common/libs/utils:files",
         "//cuttlefish/posix:temp_failure_retry",
+        "//cuttlefish/process:parent_death",
         "//cuttlefish/process:subprocess",
         "//cuttlefish/process:subprocess_options",
         "//cuttlefish/result",
@@ -24,6 +25,12 @@ cf_cc_library(
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/strings:string_view",
     ],
+)
+
+cf_cc_library(
+    name = "parent_death",
+    srcs = ["parent_death.cc"],
+    hdrs = ["parent_death.h"],
 )
 
 cf_cc_library(
