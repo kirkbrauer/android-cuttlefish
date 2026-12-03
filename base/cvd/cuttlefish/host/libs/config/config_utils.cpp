@@ -16,6 +16,8 @@
 
 #include "cuttlefish/host/libs/config/config_utils.h"
 
+#include <stdlib.h>
+
 #include <iomanip>
 #include <sstream>
 #include <string>
@@ -151,8 +153,14 @@ std::string DefaultQemuBinaryDir() {
   // Homebrew's, lacks rutabaga. The host tools of a fetched package are links
   // into the macOS package (cvd's substitution), so the real directory of this
   // executable is that package's bin/; a package of its own has it too.
-  for (const std::string& bin :
-       {android::base::GetExecutableDirectory(), HostBinaryDir()}) {
+  // The real file, not the link it was started by: macOS does not resolve it.
+  std::string exe_dir = android::base::GetExecutableDirectory();
+  if (char* real = realpath(android::base::GetExecutablePath().c_str(), nullptr);
+      real != nullptr) {
+    exe_dir = android::base::Dirname(real);
+    free(real);
+  }
+  for (const std::string& bin : {exe_dir, HostBinaryDir()}) {
     const std::string bundled = bin + "/../qemu/bin";
     if (FileExists(bundled + "/qemu-system-aarch64")) {
       return bundled;

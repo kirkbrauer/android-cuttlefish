@@ -247,6 +247,21 @@ std::optional<std::string> InitializeLogs(std::vector<std::string>& all_args) {
 }  // namespace cuttlefish
 
 int main(int argc, char** argv) {
+#ifdef __APPLE__
+  // cvd finds its package (cuttlefish-common) and its siblings beside its own
+  // file. On Linux that is what /proc/self/exe names; macOS names the path it
+  // was started by, e.g. a package manager's link (Homebrew's bin/cvd). Run
+  // from the real file, so that everything after sees the package.
+  {
+    std::string self = android::base::GetExecutablePath();
+    if (char* real = realpath(self.c_str(), nullptr); real != nullptr) {
+      if (self != real) {
+        execv(real, argv);
+      }
+      free(real);
+    }
+  }
+#endif
   srand(time(NULL));
 
   std::vector<std::string> all_args(argv, argv + argc);

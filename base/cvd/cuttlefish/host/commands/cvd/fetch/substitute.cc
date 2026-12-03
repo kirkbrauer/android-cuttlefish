@@ -15,6 +15,8 @@
 
 #include "cuttlefish/host/commands/cvd/fetch/substitute.h"
 
+#include <stdlib.h>
+
 #include <unistd.h>
 
 #include <cerrno>
@@ -52,6 +54,14 @@ namespace {
  */
 Result<std::string> GetCuttlefishCommonDir() {
   std::string cvd_exe = android::base::GetExecutablePath();
+#ifdef __APPLE__
+  // macOS gives the path the program was started by (a package manager's link,
+  // e.g. Homebrew's bin/cvd), not the file itself as Linux's /proc/self/exe does.
+  if (char* real = realpath(cvd_exe.c_str(), nullptr); real != nullptr) {
+    cvd_exe = real;
+    free(real);
+  }
+#endif
   CF_EXPECTF(absl::EndsWith(cvd_exe, "cuttlefish-common/bin/cvd"),
              "Can't perform substitutions when cvd is not under "
              "cuttlefish-common/bin, it's currently at {}",

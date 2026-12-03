@@ -24,6 +24,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"runtime"
 	"strconv"
 	"strings"
 
@@ -31,9 +32,16 @@ import (
 	hoexec "github.com/google/android-cuttlefish/frontend/src/host_orchestrator/orchestrator/exec"
 )
 
-const (
-	CVDBin = "/usr/bin/cvd"
-)
+// CVDBin is the cvd that Host Orchestrator runs: the Debian package's on Linux. On macOS there is no
+// /usr/bin/cvd (a package manager links it elsewhere, e.g. Homebrew's bin), so it is the cvd on PATH.
+var CVDBin = func() string {
+	if runtime.GOOS == "darwin" {
+		if p, err := exec.LookPath("cvd"); err == nil {
+			return p
+		}
+	}
+	return "/usr/bin/cvd"
+}()
 
 // Wrapper around the cvd command, exposing the tool's subcommands as functions
 type CLI struct {

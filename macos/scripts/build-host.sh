@@ -135,11 +135,13 @@ TOML
 install_bin "$B/target/release/vhost_user_input" "$HOSTPKG/bin/cf_vhost_user_input"   # its Bazel name
 
 # --- Go ------------------------------------------------------------------------------------------------
-log "building the VHAL and the WebRTC operator (Go)"
+log "building the VHAL, the WebRTC operator and Host Orchestrator (Go)"
 ( cd "$MACOS_DIR/vhal-server" && go build -o "$SRC/vhal_proxy_server" . )
 install_bin "$SRC/vhal_proxy_server" "$HOSTPKG/bin/vhal_proxy_server"
 ( cd "$FRONTEND_SRC/operator" && go build -o "$SRC/webrtc_operator" . )
 install_bin "$SRC/webrtc_operator" "$HOSTPKG/bin/webrtc_operator"
+( cd "$FRONTEND_SRC/host_orchestrator" && go build -o "$SRC/host_orchestrator" . )
+install_bin "$SRC/host_orchestrator" "$HOSTPKG/bin/host_orchestrator"   # the REST API on :2080
 
 # --- From the Android Emulator, and shims ---------------------------------------------------------------
 log "netsimd, the Vulkan drivers and the shims"

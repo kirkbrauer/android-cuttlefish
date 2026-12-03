@@ -7,8 +7,9 @@
 #   rutabaga   rutabaga_gfx_ffi, the C interface QEMU's virtio-gpu-rutabaga uses, built with gfxstream.
 #   QEMU       With Hypervisor.framework, rutabaga, cocoa and vhost-user (vsock, input, the Wi-Fi radio),
 #              plus this port's patch (macos/patches/qemu): the rawfb display that feeds the WebRTC streamer,
-#              crosvm's display identity, and vhost-user notifiers that work on pipes. No OpenGL: nothing
-#              here uses QEMU's own GL, which keeps Homebrew's epoxy and virglrenderer out.
+#              crosvm's display identity, and vhost-user notifiers that work on pipes. No OpenGL (nothing here
+#              uses QEMU's own GL) and no optional libraries: at run time it needs only glib, pixman and
+#              libslirp from Homebrew, which a package can declare.
 source "$(dirname "$0")/env.sh"
 
 [ -f "$EMULATOR_DIR/lib64/libgfxstream_backend.dylib" ] || die "no Android Emulator at $EMULATOR_DIR (make deps)"
@@ -72,7 +73,10 @@ rm -rf "$SRC/qemu-build"; mkdir -p "$SRC/qemu-build"
     --prefix="$QEMU_PREFIX" --target-list=aarch64-softmmu \
     --enable-hvf --enable-cocoa --enable-rutabaga-gfx --enable-vhost-user \
     --disable-vhost-net --disable-opengl --disable-virglrenderer --disable-spice --disable-pvg \
-    --disable-sdl --disable-gtk --disable-vnc-jpeg --disable-docs --disable-guest-agent
+    --disable-sdl --disable-gtk --disable-vnc-jpeg --disable-docs --disable-guest-agent \
+    --disable-capstone --disable-gnutls --disable-png --disable-zstd --disable-libusb --disable-libssh \
+    --disable-curl --disable-bzip2 --disable-lzo --disable-snappy --disable-libnfs --disable-curses \
+    --disable-gcrypt --disable-nettle
   ninja install )
 
 # gfxstream loads its Vulkan loader and drivers from lib64/vulkan beside the binary.

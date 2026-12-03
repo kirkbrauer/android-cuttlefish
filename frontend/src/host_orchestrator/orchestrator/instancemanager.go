@@ -17,6 +17,9 @@ package orchestrator
 import (
 	"fmt"
 	"os"
+	"os/exec"
+	"runtime"
+	"strings"
 
 	apiv1 "github.com/google/android-cuttlefish/frontend/src/host_orchestrator/api/v1"
 	"github.com/google/android-cuttlefish/frontend/src/host_orchestrator/orchestrator/cvd"
@@ -129,6 +132,14 @@ type HostValidator struct {
 }
 
 func (v *HostValidator) Validate() error {
+	if runtime.GOOS == "darwin" {
+		// macOS: devices run on Hypervisor.framework, not KVM.
+		out, err := exec.Command("/usr/sbin/sysctl", "-n", "kern.hv_support").Output()
+		if err != nil || strings.TrimSpace(string(out)) != "1" {
+			return operator.NewInternalError("Hypervisor.framework is not available on this Mac.", nil)
+		}
+		return nil
+	}
 	if ok, _ := fileExist("/dev/kvm"); !ok {
 		return operator.NewInternalError("Nested virtualization is not enabled.", nil)
 	}
