@@ -1,0 +1,15 @@
+--- a/src/vios_backend/streams.rs	2026-12-07 03:29:28.589987032 +0000
++++ b/src/vios_backend/streams.rs	2026-12-07 03:29:28.597490281 +0000
+@@ -255,9 +255,9 @@
+             StreamState::Started => {
+                 while let Some(mut desc) = self.buffer_queue.pop_front() {
+                     let reader = &mut desc.reader;
+-                    // Ignore the first buffer, it was already read by the time this thread
+-                    // receives the descriptor
+-                    reader.consume(std::mem::size_of::<virtio_snd_pcm_xfer>());
++                    // The worker already read the virtio_snd_pcm_xfer header off this reader
++                    // to find the stream the buffer is for. What is left is the audio: skipping
++                    // a header here would drop its first bytes.
+                     let writer = &mut desc.writer;
+                     let io_res = if self.capture {
+                         let buffer_size =

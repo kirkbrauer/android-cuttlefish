@@ -55,6 +55,16 @@ crosvm_bin.annotation(
         "@@//:virglrenderer_import",
     ],
 )
+
+# The vios backend of virtio-snd skips the header of a playback buffer twice,
+# which drops the first four bytes of audio of every buffer the guest sends.
+crosvm_bin.annotation(
+    crate = "device_virtio_snd",
+    patch_args = ["-p1"],
+    patches = ["@//build_external/crosvm:PATCH.virtio_snd_vios_playback_header.patch"],
+    repositories = ["crosvm_bin"],
+)
+
 crosvm_bin.annotation(
     crate = "rutabaga_gfx",
     crate_features = [
