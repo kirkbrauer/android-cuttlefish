@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <vector>
 #include "audio_settings.h"
 
@@ -11,6 +12,27 @@
 
 namespace cuttlefish {
 namespace {
+
+// The mixer hands the sink one chunk of audio per interval.
+constexpr auto kInterval = std::chrono::milliseconds(10);
+
+// The guest delivers audio in periods of its own choosing, on its own timer,
+// and the mixer consumes it in 10ms chunks on another. Audio that starts after
+// silence is held back for this many intervals, so that the next periods are
+// already there when their turn comes instead of arriving a moment too late.
+// This is latency added to playback.
+constexpr size_t kCushionIntervals = 3;
+
+// A stream that is still active but has less than one chunk ready is not
+// played padded with silence right away: the rest of the chunk is usually just
+// late. The mixer waits this many intervals for it, sending silence meanwhile,
+// before it plays what it has.
+constexpr size_t kMaxStarvedIntervals = 5;
+
+// A guest that delivers faster than the mixer consumes would make the buffer,
+// and with it the latency, grow without bound. Beyond this many intervals of
+// buffered audio the oldest is dropped.
+constexpr size_t kMaxBufferedIntervals = 50;
 
 class CvdAudioFrameBuffer : public webrtc_streaming::AudioFrameBuffer {
  public:
@@ -142,7 +164,8 @@ AudioMixer::AudioMixer(std::shared_ptr<webrtc_streaming::AudioSink> audio_sink,
     : channels_count_(GetChannelsCount(settings.channels_layout)),
       sample_rate_(settings.sample_rate),
       audio_sink_(std::move(audio_sink)),
-      mixed_buffer_(chunk_frames_count_ * frame_size_bytes_) {}
+      mixed_buffer_(chunk_frames_count_ * frame_size_bytes_),
+      silence_(chunk_frames_count_ * frame_size_bytes_) {}
 
 AudioMixer::~AudioMixer() { Stop(); }
 
@@ -184,6 +207,11 @@ void AudioMixer::OnPlayback(uint32_t stream_id, uint32_t stream_sample_rate,
   // If stream was not active it will start from the next 10ms bucket
   const auto next_frame_id = it == next_frame_.end() ? 0 : it->second;
 
+  if (last_active_frame_ == 0) {
+    // Nothing was waiting to be played: this data starts, or resumes, playback
+    refill_time_ = std::chrono::steady_clock::now();
+  }
+
   // Resize the buffer to fit extra frames_count samples
   const auto buffer_size = mixed_buffer_.size();
   if (buffer_size < (next_frame_id + frames_count) * frame_size_bytes_) {
@@ -218,9 +246,20 @@ void AudioMixer::OnPlayback(uint32_t stream_id, uint32_t stream_sample_rate,
   }
 }
 
-void AudioMixer::MixerLoop() {
-  static constexpr auto kInterval = std::chrono::milliseconds(10);  // milliseconds
+void AudioMixer::Consume(size_t frames) {
+  for (auto& [id, frame] : next_frame_) {
+    frame = frame > frames ? frame - frames : 0;
+  }
+  last_active_frame_ =
+      last_active_frame_ > frames ? last_active_frame_ - frames : 0;
+  if (last_active_frame_ > 0) {
+    std::memmove(mixed_buffer_.data(),
+                 mixed_buffer_.data() + frames * frame_size_bytes_,
+                 last_active_frame_ * frame_size_bytes_);
+  }
+}
 
+void AudioMixer::MixerLoop() {
   auto next_frame_time = std::chrono::system_clock::now();
 
   while (!stop_mixer_.load()) {
@@ -233,6 +272,7 @@ void AudioMixer::MixerLoop() {
 
     if (next_frame_.empty() && last_active_frame_ == 0) {
       // No active streams and nothing to play, block until there is
+      starved_intervals_ = 0;
       mixer_cv_.wait(
           lock, [&]() { return !next_frame_.empty() || stop_mixer_.load(); });
       if (stop_mixer_.load()) {
@@ -241,8 +281,42 @@ void AudioMixer::MixerLoop() {
       next_frame_time = std::chrono::system_clock::now();
     }
 
+    // Whether to send silence for this interval and keep what is buffered
+    bool hold = false;
+    if (!next_frame_.empty()) {
+      if (std::chrono::steady_clock::now() <
+          refill_time_ + kCushionIntervals * kInterval) {
+        // Playback has just started: let the cushion build up
+        hold = true;
+      } else if (last_active_frame_ < chunk_frames_count_) {
+        // Underrun. Holding the data for an interval, instead of playing it
+        // with a gap in it, also puts the stream one interval further behind
+        // the guest, so the same lateness does not cause another underrun.
+        ++starved_intervals_;
+        hold = last_active_frame_ == 0 ||
+               starved_intervals_ <= kMaxStarvedIntervals;
+      } else {
+        starved_intervals_ = 0;
+      }
+    }
+
+    const int64_t timestamp_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            next_frame_time.time_since_epoch())
+            .count();
+    next_frame_time += kInterval;
+
+    if (hold) {
+      const CvdAudioFrameBuffer silence(silence_.data(), sample_size_bytes_ * 8,
+                                        sample_rate_, channels_count_,
+                                        chunk_frames_count_);
+      audio_sink_->OnFrame(silence, timestamp_ms);
+      continue;
+    }
+
     if (last_active_frame_ < chunk_frames_count_) {
-      // Fill the rest of 10ms bucket with 0s
+      // The end of a stream, or of the wait for the rest of a chunk: fill the
+      // rest of 10ms bucket with 0s
       std::fill(mixed_buffer_.data() + last_active_frame_ * frame_size_bytes_,
                 mixed_buffer_.data() + chunk_frames_count_ * frame_size_bytes_,
                 0);
@@ -251,30 +325,13 @@ void AudioMixer::MixerLoop() {
     const CvdAudioFrameBuffer audio_frame_buffer(
         mixed_buffer_.data(), sample_size_bytes_ * 8, sample_rate_,
         channels_count_, chunk_frames_count_);
-
-    const int64_t timestamp_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            next_frame_time.time_since_epoch())
-            .count();
     audio_sink_->OnFrame(audio_frame_buffer, timestamp_ms);
-    next_frame_time += kInterval;
+    Consume(chunk_frames_count_);
 
-    // Frame
-    for (auto& [id, frame] : next_frame_) {
-      if (frame > chunk_frames_count_) {
-        frame -= chunk_frames_count_;
-      } else {
-        frame = 0;
-      }
-    }
-    last_active_frame_ = last_active_frame_ > chunk_frames_count_
-                             ? last_active_frame_ - chunk_frames_count_
-                             : 0;
-    if (last_active_frame_ > 0) {
-      std::memmove(
-          mixed_buffer_.data(),
-          mixed_buffer_.data() + chunk_frames_count_ * frame_size_bytes_,
-          last_active_frame_ * frame_size_bytes_);
+    const size_t max_buffered = kMaxBufferedIntervals * chunk_frames_count_;
+    if (last_active_frame_ > max_buffered) {
+      // The guest is ahead of the mixer by too much: skip to the cushion
+      Consume(last_active_frame_ - kCushionIntervals * chunk_frames_count_);
     }
   }
 }

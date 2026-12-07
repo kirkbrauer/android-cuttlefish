@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <memory>
 #include <mutex>
@@ -34,6 +35,8 @@ class AudioMixer {
  private:
   // The main mixing loop that runs on its own thread.
   void MixerLoop();
+  // Drops the first `frames` frames of mixed_buffer_. Called with mutex_ held.
+  void Consume(size_t frames);
 
   const uint8_t channels_count_;
   const uint32_t sample_rate_;
@@ -59,8 +62,19 @@ class AudioMixer {
   // Frame index per stream to put next available data to
   std::unordered_map<uint32_t, size_t> next_frame_;
 
+  // When playback data last arrived while mixed_buffer_ held none. Playback
+  // of that data is held back for a short time, see MixerLoop.
+  std::chrono::steady_clock::time_point refill_time_;
+
+  // How many intervals in a row an active stream had less than one chunk
+  // of data ready
+  size_t starved_intervals_ = 0;
+
   ////////////////////////////////////////////////////
   ////////////////////////////////////////////////////
+
+  // One chunk of silence
+  const std::vector<uint8_t> silence_;
 
   std::thread mixer_thread_;
   std::atomic<bool> stop_mixer_{false};
